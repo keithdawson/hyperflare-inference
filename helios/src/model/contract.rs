@@ -148,6 +148,32 @@ pub struct ElasticExpertCacheContract {
     pub w2_bytes_per_slot: u64,
     pub bands: Vec<ElasticExpertBandContract>,
     pub layers: Vec<u32>,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core"),
+        serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")
+    )]
+    pub layer_w13_bytes_per_slot: std::collections::BTreeMap<u32, u64>,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core"),
+        serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")
+    )]
+    pub layer_w2_bytes_per_slot: std::collections::BTreeMap<u32, u64>,
+}
+
+impl ElasticExpertCacheContract {
+    pub fn w13_bytes_per_slot_for_layer(&self, layer: u32) -> u64 {
+        self.layer_w13_bytes_per_slot
+            .get(&layer)
+            .copied()
+            .unwrap_or(self.w13_bytes_per_slot)
+    }
+
+    pub fn w2_bytes_per_slot_for_layer(&self, layer: u32) -> u64 {
+        self.layer_w2_bytes_per_slot
+            .get(&layer)
+            .copied()
+            .unwrap_or(self.w2_bytes_per_slot)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

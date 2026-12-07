@@ -156,6 +156,88 @@ fn env_flag_enabled(key: &str) -> bool {
     })
 }
 
+/// Parse `FLARE_ERGO_CPU_MOE_FORCE_COLD` specs like `"5:206"`, `"L05/E206"`, or `"5:206,12:7"`
+/// into `(layer_idx_0based, global_expert_id)` pairs (layer 1..=63 -> 0..63, expert 0..256).
+#[allow(dead_code)]
+fn parse_ergo_force_cold_spec(raw: &str) -> Result<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    for item in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let tok = item.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let (l_raw, e_raw) = tok
+            .split_once(':')
+            .or_else(|| tok.split_once('/'))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "invalid FLARE_ERGO_CPU_MOE_FORCE_COLD entry {tok:?}; expected 'layer:expert' (e.g. '5:206' or 'L05/E206')"
+                ))
+            })?;
+        let l_str = l_raw.trim().trim_start_matches(['L', 'l']);
+        let e_str = e_raw.trim().trim_start_matches(['E', 'e']);
+        let layer_1b: usize = l_str.parse().map_err(|_| {
+            invalid(format!(
+                "invalid layer in FLARE_ERGO_CPU_MOE_FORCE_COLD entry {tok:?}"
+            ))
+        })?;
+        let expert: usize = e_str.parse().map_err(|_| {
+            invalid(format!(
+                "invalid expert in FLARE_ERGO_CPU_MOE_FORCE_COLD entry {tok:?}"
+            ))
+        })?;
+        if !(1..=63).contains(&layer_1b) || expert >= 256 {
+            return Err(invalid(format!(
+                "out-of-range FLARE_ERGO_CPU_MOE_FORCE_COLD entry {tok:?} (layer must be 1..=63, expert 0..255)"
+            )));
+        }
+        out.push((layer_1b - 1, expert));
+    }
+    Ok(out)
+}
+
+/// Initialize the 4 KiB shared `ergo_cpu_moe_hot_masks` page:
+///   - bytes `[0..2048)`    : live peer hot bitmasks `u64[63][4]`, initialized `0xFF` (all-hot before Step 1)
+///   - bytes `[2048..4096)` : static force-cold bitmasks `u64[63][4]` from `FLARE_ERGO_CPU_MOE_FORCE_COLD`
+#[allow(dead_code)]
+unsafe fn init_ergo_cpu_moe_hot_masks(
+    base: *mut u8,
+    nbytes: usize,
+    rank: usize,
+    force_cold_env: Option<&str>,
+) -> Result<()> {
+    if base.is_null() || nbytes < 4096 {
+        return Ok(());
+    }
+    let pairs = match force_cold_env {
+        Some(raw) if !raw.trim().is_empty() => parse_ergo_force_cold_spec(raw)?,
+        _ => Vec::new(),
+    };
+    unsafe {
+        std::ptr::write_bytes(base, 0xFF, 2048);
+        std::ptr::write_bytes(base.add(2048), 0x00, nbytes - 2048);
+        for &(layer0, ge) in &pairs {
+            let rk = ge >> 6;
+            let le = ge & 63;
+            let off = 2048 + (layer0 * 4 + rk) * 8;
+            let cur = std::ptr::read_unaligned(base.add(off) as *const u64);
+            std::ptr::write_unaligned(base.add(off) as *mut u64, cur | (1u64 << le));
+        }
+    }
+    if rank == 0 && !pairs.is_empty() {
+        let labels: Vec<String> = pairs
+            .iter()
+            .map(|(l0, ge)| format!("L{:02}/E{:03}", l0 + 1, ge))
+            .collect();
+        eprintln!(
+            "[helios] ergo-cpu-moe force-cold MXFP4 experts ({}): {}",
+            labels.len(),
+            labels.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Per-rank watchdog state for B1 attach handshake, timeout/error telemetry, and automatic re-arm.
 #[allow(dead_code)]
 struct ErgoCpuMoeWatchdogState {
@@ -1442,9 +1524,16 @@ impl NativeResources {
                 if allocation.name == ERGO_CPU_MOE_HOT_MASKS_NAME
                     && matches!(allocation.memory, Memory::MappedHost)
                 {
-                    // H6: Initialize 4 KiB cross-rank hot_masks table to ~0ULL (all-hot prior to step 1).
+                    // H6 + FORCE_COLD: Initialize bytes [0..2048) to 0xFF (live peer hot masks)
+                    // and bytes [2048..4096) from FLARE_ERGO_CPU_MOE_FORCE_COLD (e.g. "5:206").
                     if self.rank == 0 || allocation.stored_bytes() == 0 {
-                        std::ptr::write_bytes(address as *mut u8, 0xFF, allocation.nbytes);
+                        let fc_raw = env_nonempty("FLARE_ERGO_CPU_MOE_FORCE_COLD");
+                        init_ergo_cpu_moe_hot_masks(
+                            address as *mut u8,
+                            allocation.nbytes,
+                            self.rank,
+                            fc_raw.as_deref(),
+                        )?;
                     }
                 }
                 if allocation.name == ERGO_CPU_MOE_MAILBOX_NAME
@@ -2955,5 +3044,30 @@ mod peer_usage_tests {
         let dt = crate::execution::Dtype::try_from("int16").expect("int16 dtype must be accepted");
         assert_eq!(dt, crate::execution::Dtype::Int16);
         assert_eq!(dt.size(), 2);
+    }
+
+    #[test]
+    fn parse_and_init_ergo_force_cold_masks() {
+        let mut page = vec![0x5Au8; 4096];
+        unsafe {
+            init_ergo_cpu_moe_hot_masks(page.as_mut_ptr(), page.len(), 0, Some("5:206, L01/E000"))
+                .expect("valid force_cold spec must succeed");
+        }
+        // Bytes [0..2048) must all be 0xFF (all-hot default prior to Step 1).
+        assert!(page[..2048].iter().all(|&b| b == 0xFF));
+        // L05/E206 -> layer0=4, rk=3 (206>>6), le=14 (206&63) -> offset = 2048 + (4*4 + 3)*8
+        let off_l5_r3 = 2048 + (4 * 4 + 3) * 8;
+        let m_l5_r3 = u64::from_le_bytes(page[off_l5_r3..off_l5_r3 + 8].try_into().unwrap());
+        assert_eq!(m_l5_r3, 1u64 << 14);
+        // L01/E000 -> layer0=0, rk=0, le=0 -> offset = 2048
+        let m_l1_r0 = u64::from_le_bytes(page[2048..2056].try_into().unwrap());
+        assert_eq!(m_l1_r0, 1u64);
+        // Unspecified slot must remain 0.
+        let off_l5_r2 = 2048 + (4 * 4 + 2) * 8;
+        let m_l5_r2 = u64::from_le_bytes(page[off_l5_r2..off_l5_r2 + 8].try_into().unwrap());
+        assert_eq!(m_l5_r2, 0u64);
+        // Out-of-range layer/expert must fail loudly.
+        assert!(parse_ergo_force_cold_spec("64:0").is_err());
+        assert!(parse_ergo_force_cold_spec("5:256").is_err());
     }
 }

@@ -76,6 +76,20 @@ pub(super) fn validate_contract(
     if unique_layers.len() != spec.layers.len() {
         return Err(invalid("elastic expert cache declares duplicate layer indices"));
     }
+    for (&layer, &sb) in &spec.layer_w13_bytes_per_slot {
+        if !unique_layers.contains(&layer) || sb == 0 {
+            return Err(invalid(format!(
+                "invalid layer_w13_bytes_per_slot override for layer {layer}: {sb}"
+            )));
+        }
+    }
+    for (&layer, &sb) in &spec.layer_w2_bytes_per_slot {
+        if !unique_layers.contains(&layer) || (spec.w2_bytes_per_slot == 0 && sb > 0) || (spec.w2_bytes_per_slot > 0 && sb == 0) {
+            return Err(invalid(format!(
+                "invalid layer_w2_bytes_per_slot override for layer {layer}: {sb}"
+            )));
+        }
+    }
     let mut ascending = spec.bands.clone();
     ascending.sort_by_key(|band| band.slot_start);
     let mut cursor = spec.min_slots;
@@ -434,15 +448,16 @@ impl NativeResources {
             return Err(invalid("elastic allocation must reside in device memory"));
         }
         let raw_bytes_per_slot = match kind {
-            ElasticTensorKind::W13 => spec.w13_bytes_per_slot,
+            ElasticTensorKind::W13 => spec.w13_bytes_per_slot_for_layer(layer),
             ElasticTensorKind::W2 => {
-                if spec.w2_bytes_per_slot == 0 {
+                let w2_sb = spec.w2_bytes_per_slot_for_layer(layer);
+                if w2_sb == 0 {
                     return Err(invalid(format!(
                         "allocation {:?} uses W2 slot storage, but contract declares w2_bytes_per_slot == 0 (single-tensor layout)",
                         allocation.name
                     )));
                 }
-                spec.w2_bytes_per_slot
+                w2_sb
             }
         };
         let bytes_per_slot = usize::try_from(raw_bytes_per_slot)
@@ -778,19 +793,22 @@ impl NativeResources {
                 }
             };
 
-            let w13_copy_bytes = seed
-                .checked_mul(spec.w13_bytes_per_slot as usize)
-                .ok_or_else(|| invalid("elastic w13 seed bytes overflow"))?;
-            let w2_copy_bytes = seed
-                .checked_mul(spec.w2_bytes_per_slot as usize)
-                .ok_or_else(|| invalid("elastic w2 seed bytes overflow"))?;
-
             for &layer in &spec.layers {
+                let w13_sb = usize::try_from(spec.w13_bytes_per_slot_for_layer(layer))
+                    .map_err(|_| invalid("elastic layer w13 slot bytes overflow usize"))?;
+                let w2_sb = usize::try_from(spec.w2_bytes_per_slot_for_layer(layer))
+                    .map_err(|_| invalid("elastic layer w2 slot bytes overflow usize"))?;
+                let w13_copy_bytes = seed
+                    .checked_mul(w13_sb)
+                    .ok_or_else(|| invalid("elastic w13 seed bytes overflow"))?;
+                let w2_copy_bytes = seed
+                    .checked_mul(w2_sb)
+                    .ok_or_else(|| invalid("elastic w2 seed bytes overflow"))?;
                 let prefix = format!("elastic.L{layer}");
                 let (vram_w13, vram_w13_nbytes, _, _) = resolve(&format!("{prefix}.vram_w13"))?;
                 let (host_w13, host_w13_nbytes, host_w13_mem, _) =
                     resolve(&format!("{prefix}.host_w13"))?;
-                let w2_pair = if spec.w2_bytes_per_slot > 0 {
+                let w2_pair = if w2_sb > 0 {
                     let vram_w2 = resolve(&format!("{prefix}.vram_w2"))?;
                     let host_w2 = resolve(&format!("{prefix}.host_w2"))?;
                     Some((vram_w2, host_w2))
@@ -924,8 +942,6 @@ impl NativeResources {
                 }
 
                 let (e2s_ptr, s2e_ptr) = if let Some((e2s_vec, s2e_vec)) = custom_mapping {
-                    let w13_sb = spec.w13_bytes_per_slot as usize;
-                    let w2_sb = spec.w2_bytes_per_slot as usize;
                     for (slot, &exp_id) in s2e_vec.iter().take(seed).enumerate() {
                         let e = exp_id as usize;
                         copy_src(
@@ -1099,6 +1115,8 @@ mod tests {
                 ElasticExpertBandContract { band_id: 0, slot_start: 176, slot_end: 192 },
             ],
             layers: (3..91).collect(),
+            layer_w13_bytes_per_slot: Default::default(),
+            layer_w2_bytes_per_slot: Default::default(),
         }
     }
 
@@ -1185,6 +1203,8 @@ mod tests {
             w2_bytes_per_slot: 0,
             layers: (1..64u32).collect(),
             bands,
+            layer_w13_bytes_per_slot: Default::default(),
+            layer_w2_bytes_per_slot: Default::default(),
         };
         let yield_order = validate_contract(&spec).expect("Ergo single-tensor contract must validate");
         assert_eq!(yield_order.len(), 16);
@@ -1245,6 +1265,8 @@ mod tests {
             w2_bytes_per_slot: w2_slot,
             layers: (1..64u32).collect(),
             bands,
+            layer_w13_bytes_per_slot: Default::default(),
+            layer_w2_bytes_per_slot: Default::default(),
         };
         let yield_order =
             validate_contract(&spec).expect("Mia EXL3 EP8 dual-tensor contract must validate");
@@ -1337,5 +1359,25 @@ mod tests {
         assert_eq!(p1.expert_to_slot[63], 0);
         assert_eq!(p1.expert_to_slot[6], 1);
         assert_eq!(p1.pinned_mask, (1u64 << 36) - 1);
+    }
+
+    #[test]
+    fn per_layer_w13_slot_bytes_override_parses_and_validates() {
+        let json = r#"{
+            "num_experts": 64,
+            "min_slots": 36,
+            "max_slots": 48,
+            "w13_bytes_per_slot": 8388608,
+            "w2_bytes_per_slot": 12582912,
+            "bands": [{"band_id": 0, "slot_start": 36, "slot_end": 48}],
+            "layers": [1, 2, 3, 4, 5, 6],
+            "layer_w13_bytes_per_slot": {"5": 16777216}
+        }"#;
+        let spec: ElasticExpertCacheContract =
+            serde_json::from_str(json).expect("per-layer w13 override JSON must parse");
+        validate_contract(&spec).expect("per-layer w13 override must validate");
+        assert_eq!(spec.w13_bytes_per_slot_for_layer(1), 8 * 1024 * 1024);
+        assert_eq!(spec.w13_bytes_per_slot_for_layer(5), 16 * 1024 * 1024);
+        assert_eq!(spec.w2_bytes_per_slot_for_layer(5), 12 * 1024 * 1024);
     }
 }
