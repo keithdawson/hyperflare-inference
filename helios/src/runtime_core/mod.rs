@@ -81,7 +81,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::ptr::{null, null_mut};
 use std::sync::{
-    Arc, OnceLock,
+    Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
@@ -90,7 +90,7 @@ const ERGO_CPU_MOE_HOT_MASKS_NAME: &str = "ergo_cpu_moe_hot_masks";
 #[allow(dead_code)]
 const ERGO_CPU_MOE_MAGIC: u32 = 0x4543_5055; // "ECPU"
 #[allow(dead_code)]
-const ERGO_CPU_MOE_VERSION: u32 = 2;
+const ERGO_CPU_MOE_VERSION: u32 = 3;
 #[allow(dead_code)]
 const ERGO_CPU_MOE_HIDDEN: u32 = 8192;
 #[allow(dead_code)]
@@ -99,6 +99,8 @@ const ERGO_CPU_MOE_MAX_TOKENS: u32 = 128;
 const ERGO_CPU_MOE_MAX_ROUTES: u32 = 1024;
 #[allow(dead_code)]
 const ERGO_CPU_MOE_DEFAULT_TIMEOUT_NS: u64 = 250_000_000; // 250 ms (M5)
+#[allow(dead_code)]
+const ERGO_CPU_MOE_OFF_ABANDONED_SEQ: usize = 48;
 #[allow(dead_code)]
 const ERGO_CPU_MOE_OFF_REQ: usize = 64;
 #[allow(dead_code)]
@@ -109,19 +111,35 @@ const ERGO_CPU_MOE_OFF_STATS: usize = 192;
 const ERGO_CPU_MOE_OFF_RUNTIME_CFG: usize = 256;
 #[allow(dead_code)]
 const ERGO_CPU_MOE_RUNTIME_CFG_MAGIC: u32 = 0x4F56_4631; // "OVF1"
+#[allow(dead_code)]
+const ERGO_CPU_MOE_DAEMON_ATTACHED: u32 = 1;
+
+/// Live count of EP ranks currently attached & enabled on the CPU-MoE sidecar.
+/// Read by `scheduler::elastic` so Elastic VMM picks CPU-offload priors only when actually attached.
+static ERGO_CPU_MOE_ATTACHED_RANKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[allow(dead_code)]
+pub(crate) fn ergo_cpu_moe_is_attached() -> bool {
+    ERGO_CPU_MOE_ATTACHED_RANKS.load(Ordering::Acquire) > 0
+}
+
+/// Generate a fresh, non-zero per-load session ID (P3: mixes atomic generation counter so
+/// in-process reloads never reuse a session ID and wedge `REQUIRE_ATTACH=1`).
+#[allow(dead_code)]
 fn ergo_cpu_moe_session_id() -> u64 {
-    static SESSION: OnceLock<u64> = OnceLock::new();
-    *SESSION.get_or_init(|| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(1);
-        let pid = u64::from(std::process::id());
-        let id = nanos ^ (pid.rotate_left(32)) ^ 0x9E37_79B9_7F4A_7C15;
-        if id == 0 { 1 } else { id }
-    })
+    static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+    let seq_gen = SESSION_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let pid = u64::from(std::process::id());
+    let id = nanos
+        ^ pid.rotate_left(32)
+        ^ seq_gen.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ 0x9E37_79B9_7F4A_7C15;
+    if id == 0 { 1 } else { id }
 }
 
 pub(super) fn env_nonempty(key: &str) -> Option<String> {
@@ -238,16 +256,23 @@ unsafe fn init_ergo_cpu_moe_hot_masks(
     Ok(())
 }
 
-/// Per-rank watchdog state for B1 attach handshake, timeout/error telemetry, and automatic re-arm.
+/// Per-rank watchdog state for B1 attach handshake, timeout/error telemetry, dead-daemon early
+/// disable (>50ms stale heartbeat), and automatic re-arm.
 #[allow(dead_code)]
 struct ErgoCpuMoeWatchdogState {
     rank: usize,
     session_id: u64,
     armed_once: bool,
+    counted_attached: bool,
     last_hb_at_disable: u64,
+    last_seen_hb: u64,
+    hb_stale_since: Option<std::time::Instant>,
     was_disabled: bool,
     last_timeouts: u32,
     last_errors: u32,
+    error_log_count: u32,
+    last_error_log_at: Option<std::time::Instant>,
+    consecutive_errors: u32,
 }
 
 #[allow(dead_code)]
@@ -257,10 +282,30 @@ impl ErgoCpuMoeWatchdogState {
             rank,
             session_id,
             armed_once: false,
+            counted_attached: false,
             last_hb_at_disable: 0,
+            last_seen_hb: 0,
+            hb_stale_since: None,
             was_disabled: true,
             last_timeouts: 0,
             last_errors: 0,
+            error_log_count: 0,
+            last_error_log_at: None,
+            consecutive_errors: 0,
+        }
+    }
+
+    fn set_attached_metric(&mut self, attached: bool) {
+        if attached && !self.counted_attached {
+            self.counted_attached = true;
+            ERGO_CPU_MOE_ATTACHED_RANKS.fetch_add(1, Ordering::AcqRel);
+        } else if !attached && self.counted_attached {
+            self.counted_attached = false;
+            let _ = ERGO_CPU_MOE_ATTACHED_RANKS.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(1)),
+            );
         }
     }
 
@@ -277,6 +322,7 @@ impl ErgoCpuMoeWatchdogState {
             let timeouts = (&*(stats.add(24) as *const AtomicU32)).load(Ordering::Acquire);
             let errors = (&*(stats.add(28) as *const AtomicU32)).load(Ordering::Acquire);
             let rearm_atom = &*(stats.add(32) as *const AtomicU32);
+            let daemon_state = (&*(stats.add(36) as *const AtomicU32)).load(Ordering::Acquire);
 
             if timeouts > self.last_timeouts {
                 eprintln!(
@@ -287,28 +333,83 @@ impl ErgoCpuMoeWatchdogState {
                 self.last_timeouts = timeouts;
             }
             if errors > self.last_errors {
-                eprintln!(
-                    "[helios] WARN: ergo-cpu-moe rank {} daemon reported error status (errors={}); \
-                     GPU took per-layer PCIe fallback",
-                    self.rank, errors
-                );
+                let delta = errors - self.last_errors;
+                self.consecutive_errors = self.consecutive_errors.saturating_add(delta);
                 self.last_errors = errors;
+                self.error_log_count = self.error_log_count.saturating_add(1);
+                let now = std::time::Instant::now();
+                let should_log = self.error_log_count <= 3
+                    || self.last_error_log_at
+                        .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(5));
+                if should_log {
+                    eprintln!(
+                        "[helios] WARN: ergo-cpu-moe rank {} daemon reported error status (errors={}, consecutive={}); \
+                         GPU took per-layer PCIe fallback",
+                        self.rank, errors, self.consecutive_errors
+                    );
+                    self.last_error_log_at = Some(now);
+                }
+                // P3: Disable rank after 16 consecutive daemon errors to stop persistent spam/fallback churn.
+                if self.consecutive_errors >= 16 && enabled_atom.load(Ordering::Acquire) != 0 {
+                    enabled_atom.store(0, Ordering::Release);
+                    self.was_disabled = true;
+                    self.last_hb_at_disable = hb_ns;
+                    self.set_attached_metric(false);
+                    eprintln!(
+                        "[helios] WARN: ergo-cpu-moe rank {} disabled after {} consecutive daemon errors; \
+                         serving via GPU PCIe fallback",
+                        self.rank, self.consecutive_errors
+                    );
+                }
+            } else {
+                self.consecutive_errors = 0;
             }
 
             let cur_enabled = enabled_atom.load(Ordering::Acquire);
             if cur_enabled != 0 {
                 self.was_disabled = false;
                 self.armed_once = true;
+                self.set_attached_metric(true);
+                // P3: Proactively disable if daemon detached or heartbeat went stale > 50 ms so
+                // a crashed sidecar never stalls the next cold layer for a full 250 ms timeout!
+                let now = std::time::Instant::now();
+                if hb_ns != self.last_seen_hb {
+                    self.last_seen_hb = hb_ns;
+                    self.hb_stale_since = Some(now);
+                } else {
+                    let stale_since = *self.hb_stale_since.get_or_insert(now);
+                    let detached = attached_sid != self.session_id
+                        || daemon_state != ERGO_CPU_MOE_DAEMON_ATTACHED;
+                    if detached
+                        || now.duration_since(stale_since) >= std::time::Duration::from_millis(50)
+                    {
+                        enabled_atom.store(0, Ordering::Release);
+                        self.was_disabled = true;
+                        self.last_hb_at_disable = hb_ns;
+                        self.hb_stale_since = None;
+                        self.set_attached_metric(false);
+                        eprintln!(
+                            "[helios] WARN: ergo-cpu-moe rank {} daemon heartbeat stale/detached (state={}); \
+                             proactively disabled to avoid 250ms GPU wait stall",
+                            self.rank, daemon_state
+                        );
+                    }
+                }
                 return false;
             }
 
+            self.set_attached_metric(false);
+            self.hb_stale_since = None;
             if !self.was_disabled {
                 self.was_disabled = true;
                 self.last_hb_at_disable = hb_ns;
                 return false;
             }
 
-            if attached_sid == self.session_id && hb_ns > self.last_hb_at_disable {
+            if attached_sid == self.session_id
+                && daemon_state == ERGO_CPU_MOE_DAEMON_ATTACHED
+                && hb_ns > self.last_hb_at_disable
+            {
                 let req_seq = req_seq_atom.load(Ordering::Acquire);
                 let ready_seq = ready_seq_atom.load(Ordering::Acquire);
                 if ready_seq >= req_seq {
@@ -320,6 +421,10 @@ impl ErgoCpuMoeWatchdogState {
                     enabled_atom.store(1, Ordering::Release);
                     self.was_disabled = false;
                     self.armed_once = true;
+                    self.last_seen_hb = hb_ns;
+                    self.hb_stale_since = Some(std::time::Instant::now());
+                    self.consecutive_errors = 0;
+                    self.set_attached_metric(true);
                     eprintln!(
                         "[helios] ergo-cpu-moe rank {} {} (session=0x{:016x}, seq={}, timeouts={}, errors={}, rearms={})",
                         self.rank,
@@ -355,7 +460,7 @@ impl ErgoCpuMoeWatchdog {
             .spawn(move || {
                 let mut warn_ticks: u32 = 0;
                 while !stop_bg.load(Ordering::Acquire) {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
@@ -364,7 +469,7 @@ impl ErgoCpuMoeWatchdog {
                     }
                     if st.was_disabled && !st.armed_once {
                         warn_ticks += 1;
-                        if warn_ticks % 50 == 0 {
+                        if warn_ticks % 200 == 0 {
                             eprintln!(
                                 "[helios] WARN: ergo-cpu-moe rank {} still waiting for daemon attach (session=0x{:016x}); \
                                  serving via GPU PCIe fallback",
@@ -373,6 +478,7 @@ impl ErgoCpuMoeWatchdog {
                         }
                     }
                 }
+                st.set_attached_metric(false);
             })
             .ok();
         Self { stop, handle }
@@ -1292,14 +1398,50 @@ impl NativeResources {
                                             "cannot create FLARE_ERGO_CPU_MOE_SHM_DIR {shm_dir:?}: {err}"
                                         ))
                                     })?;
+                                    // R2-P1-3: Verify tmpfs backing before GPU-pinning shared mailbox files!
+                                    #[cfg(target_os = "linux")]
+                                    if is_cpu_mailbox {
+                                        const TMPFS_MAGIC: i64 = 0x0102_1994;
+                                        let c_dir = CString::new(shm_dir.as_str()).map_err(|_| {
+                                            invalid(format!("invalid FLARE_ERGO_CPU_MOE_SHM_DIR {shm_dir:?}"))
+                                        })?;
+                                        let mut sfs: libc::statfs = std::mem::zeroed();
+                                        if libc::statfs(c_dir.as_ptr(), &mut sfs) == 0 {
+                                            let ftype = sfs.f_type as i64;
+                                            let is_tmpfs = ftype == TMPFS_MAGIC;
+                                            if self.rank == 0 {
+                                                eprintln!(
+                                                    "[helios] ergo-cpu-moe shm dir {shm_dir:?} filesystem: {} (f_type=0x{:x})",
+                                                    if is_tmpfs { "tmpfs" } else { "NON-TMPFS" },
+                                                    ftype
+                                                );
+                                            }
+                                            if !is_tmpfs {
+                                                let require_tmpfs = env_flag_enabled("FLARE_ERGO_CPU_MOE_REQUIRE_TMPFS");
+                                                let msg = format!(
+                                                    "FLARE_ERGO_CPU_MOE_SHM_DIR {shm_dir:?} is not on tmpfs (f_type=0x{:x}); \
+                                                     GPU pinning regular disk-backed files violates Linux pin_user_pages rules. \
+                                                     Mount tmpfs on {shm_dir:?} or use /dev/shm/ergo_cpu_moe",
+                                                    ftype
+                                                );
+                                                if require_tmpfs {
+                                                    return Err(invalid(msg));
+                                                }
+                                                if self.rank == 0 {
+                                                    eprintln!("[helios] WARN: {msg}");
+                                                }
+                                            }
+                                        }
+                                    }
                                     let file_path = format!("{shm_dir}/{fname}");
                                     let c_path = CString::new(file_path.as_str()).map_err(|_| {
                                         invalid(format!("invalid CPU MoE mailbox path {file_path:?}"))
                                     })?;
+                                    // P3: O_NOFOLLOW prevents symlink clobbering; 0o660 + fchmod avoids 0o666 world-write.
                                     let fd = libc::open(
                                         c_path.as_ptr(),
-                                        libc::O_RDWR | libc::O_CREAT,
-                                        0o666 as libc::c_uint,
+                                        libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW,
+                                        0o660 as libc::c_uint,
                                     );
                                     if fd < 0 {
                                         return Err(invalid(format!(
@@ -1307,6 +1449,7 @@ impl NativeResources {
                                             std::io::Error::last_os_error()
                                         )));
                                     }
+                                    let _ = libc::fchmod(fd, 0o660);
                                     if libc::ftruncate(fd, allocation.nbytes as libc::off_t) != 0 {
                                         let err = std::io::Error::last_os_error();
                                         libc::close(fd);
@@ -3015,9 +3158,11 @@ mod peer_usage_tests {
             let stats = base.add(ERGO_CPU_MOE_OFF_STATS);
             std::ptr::write_unaligned(stats.add(0) as *mut u64, sid);
             std::ptr::write_unaligned(stats.add(8) as *mut u64, 1_000_000u64);
+            std::ptr::write_unaligned(stats.add(36) as *mut u32, ERGO_CPU_MOE_DAEMON_ATTACHED);
             assert!(wd.poll_once(base));
             assert_eq!(std::ptr::read_unaligned(base.add(8) as *const u32), 1);
             assert_eq!(std::ptr::read_unaligned(stats.add(32) as *const u32), 0);
+            assert!(ergo_cpu_moe_is_attached());
 
             std::ptr::write_unaligned(base.add(ERGO_CPU_MOE_OFF_REQ) as *mut u64, 42u64);
             std::ptr::write_unaligned(base.add(ERGO_CPU_MOE_OFF_READY) as *mut u64, 41u64);
@@ -3036,7 +3181,20 @@ mod peer_usage_tests {
             assert!(wd.poll_once(base));
             assert_eq!(std::ptr::read_unaligned(base.add(8) as *const u32), 1);
             assert_eq!(std::ptr::read_unaligned(stats.add(32) as *const u32), 1);
+
+            // P3: Stale heartbeat (>50ms) while enabled proactively disables the rank!
+            wd.hb_stale_since = Some(std::time::Instant::now() - std::time::Duration::from_millis(80));
+            assert!(!wd.poll_once(base));
+            assert_eq!(std::ptr::read_unaligned(base.add(8) as *const u32), 0);
+            wd.set_attached_metric(false);
         }
+
+        // P3: Session IDs must be strictly unique across reloads (never OnceLock-cached).
+        let s1 = ergo_cpu_moe_session_id();
+        let s2 = ergo_cpu_moe_session_id();
+        assert_ne!(s1, 0);
+        assert_ne!(s2, 0);
+        assert_ne!(s1, s2);
     }
 
     #[test]

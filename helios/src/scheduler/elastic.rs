@@ -291,9 +291,16 @@ struct PriorCurves {
 }
 
 fn cpu_moe_offload_enabled() -> bool {
-    std::env::var("FLARE_ERGO_CPU_MOE_SHM_DIR")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
+    #[cfg(feature = "runtime-core")]
+    {
+        crate::runtime_core::ergo_cpu_moe_is_attached()
+    }
+    #[cfg(not(feature = "runtime-core"))]
+    {
+        std::env::var("FLARE_ERGO_CPU_MOE_SHM_DIR")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    }
 }
 
 fn select_prior_curves(manifest: &ElasticManifest) -> PriorCurves {

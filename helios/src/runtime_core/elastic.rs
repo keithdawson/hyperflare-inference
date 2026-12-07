@@ -700,16 +700,16 @@ impl NativeResources {
         // Optional Improvement 3 runtime pin file override (`FLARE_ERGO_EXL3_PIN_FILE`).
         let runtime_pin_plans = match std::env::var("FLARE_ERGO_EXL3_PIN_FILE") {
             Ok(raw) if !raw.trim().is_empty() => {
-                // L2: Refuse pin file unless Parallax LFU mode is enabled and static_hot == 0.
-                if let Ok(raw_p) = std::env::var("FLARE_ERGO_EP8_PARALLAX_LFU")
-                    && matches!(
-                        raw_p.trim().to_ascii_lowercase().as_str(),
-                        "0" | "false" | "no" | "off"
-                    )
-                {
-                    return Err(invalid(
-                        "FLARE_ERGO_EXL3_PIN_FILE requires Parallax LFU mode (FLARE_ERGO_EP8_PARALLAX_LFU=1)",
-                    ));
+                // L2 + R2-P3: Verify from the `.core` execution manifest itself (not merely env vars!)
+                // that Parallax LFU pinning buffers (`elastic.L{layer}.pinned_mask`) exist in this core.
+                if let Some(&first_layer) = spec.layers.first() {
+                    let pm_name = format!("elastic.L{first_layer}.pinned_mask");
+                    if !execution.buffers.iter().any(|b| b.name == pm_name) {
+                        return Err(invalid(format!(
+                            "FLARE_ERGO_EXL3_PIN_FILE requires a Parallax LFU `.core` exporting {pm_name:?} \
+                             (re-export with FLARE_ERGO_EP8_PARALLAX_LFU=1, FLARE_ERGO_EP8_STATIC_HOT=0, FLARE_ERGO_EP8_K_SPARE=0)"
+                        )));
+                    }
                 }
                 if let Ok(raw_sh) = std::env::var("FLARE_ERGO_EP8_STATIC_HOT")
                     && raw_sh.trim().parse::<u32>().unwrap_or(0) > 0

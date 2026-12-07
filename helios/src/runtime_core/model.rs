@@ -1235,6 +1235,7 @@ impl NativeModel {
                     ))
                 })?;
                 let table = parse_ergo_sensitivity_bytes(&raw)?;
+                let mut uploaded_ranks = 0usize;
                 for (rank, core) in model.ranks.iter().zip(&cores) {
                     if let Some((addr, nbytes)) =
                         rank.resolve_execution_buffer_addr(core, "ergo.cpu_moe_sensitivity")
@@ -1248,6 +1249,22 @@ impl NativeModel {
                             "cuMemcpyHtoD_v2",
                             (rank.driver.upload)(addr, table.as_ptr().cast(), ERGO_TABLE_BYTES),
                         )?;
+                        uploaded_ranks += 1;
+                    }
+                }
+                if uploaded_ranks == 0 {
+                    eprintln!(
+                        "[helios] WARN: FLARE_ERGO_CPU_MOE_SENSITIVITY_FILE={sens_path:?} was set, \
+                         but this .core does not export 'ergo.cpu_moe_sensitivity'; clearing use_sensitivity=0"
+                    );
+                    for rank in &model.ranks {
+                        if let Some(mb) = rank.allocations.get(super::ERGO_CPU_MOE_MAILBOX_NAME)
+                            && mb.nbytes >= 4096
+                            && matches!(mb.memory, Memory::MappedHost)
+                        {
+                            let ptr = (mb.address as *mut u8).add(super::ERGO_CPU_MOE_OFF_RUNTIME_CFG + 28) as *mut u32;
+                            std::ptr::write_unaligned(ptr, 0u32);
+                        }
                     }
                 }
             }

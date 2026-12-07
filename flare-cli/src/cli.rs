@@ -27,7 +27,7 @@ pub const ROCE_SWITCH_ONLY: &str = "--roce-switch-only";
 #[derive(Debug, Parser)]
 #[command(
     name = "flare",
-    version,
+    version = env!("FLARE_VERSION_STR"),
     about = "Serve prepared models on NVIDIA GPUs"
 )]
 pub struct Cli {
