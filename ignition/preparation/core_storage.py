@@ -356,12 +356,18 @@ class CoreStorage:
     def host_allocate(self, name, shape, dtype):
         size = math.prod(shape) * dtype.itemsize
         # Host mappings are whole host pages; Grace kernels may use 64 KiB pages.
-        extent = -(-size // mmap.PAGESIZE) * mmap.PAGESIZE
+        # Named CPU-MoE mailbox regions are 2 MiB-aligned so runtime MAP_SHARED / hugetlb aligns cleanly;
+        # hot_masks is 4 KiB-aligned (single shared page).
+        align = (2 << 20) if name == "ergo_cpu_moe_mailbox" else mmap.PAGESIZE
+        extent = -(-size // align) * align
         region_type = WindowsHostRegion if os.name == "nt" else HostRegion
+        if name == "ergo_cpu_moe_mailbox" and (self._host_cursor % align) != 0:
+            self._host_cursor = -(-self._host_cursor // align) * align
         if self._host_cursor + extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             raise MemoryError("native core host-address range exhausted")
         region = region_type(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
                              lock=self.integrated)
+        region.name = name
         if self._host_cursor + region.extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             region.close()
             raise MemoryError("native core host-address range exhausted")

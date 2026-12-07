@@ -378,9 +378,19 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     allocations.extend(Allocation(f"peer-{index}", address, size, alignment=storage.granularity,
         initialize="zero", preserve_address=True, memory="peer")
         for index, (address, size) in enumerate(sorted(imports.items())))
-    allocations.extend(Allocation(f"host-{index}", region.address, region.extent, alignment=4096,
-        preserve_address=True, memory="mapped_host") for index, region in enumerate(storage.host_regions)
-        if not region.closed)
+    _NAMED_HOST_REGIONS = ("ergo_cpu_moe_mailbox", "ergo_cpu_moe_hot_masks")
+    allocations.extend(
+        Allocation(
+            region.name if getattr(region, "name", None) in _NAMED_HOST_REGIONS else f"host-{index}",
+            region.address,
+            region.extent,
+            alignment=(2 << 20) if getattr(region, "name", None) == "ergo_cpu_moe_mailbox" else 4096,
+            preserve_address=True,
+            memory="mapped_host",
+        )
+        for index, region in enumerate(storage.host_regions)
+        if not region.closed
+    )
     allocations.extend(Allocation(region.name, region.address, region.extent, alignment=storage.granularity,
         initialize="zero", preserve_address=True, sizing=dict(capacity=region.group,
         unit_bytes=region.unit_bytes, maximum=region.maximum)) for region in dynamic)

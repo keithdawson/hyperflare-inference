@@ -28,6 +28,7 @@ pub enum Dtype {
     Bool,
     Uint8,
     Float8E4m3fn,
+    Int16,
     Int32,
     Int64,
     Float32,
@@ -39,7 +40,7 @@ impl Dtype {
     pub fn size(self) -> usize {
         match self {
             Self::Bool | Self::Uint8 | Self::Float8E4m3fn => 1,
-            Self::Float16 | Self::Bfloat16 => 2,
+            Self::Int16 | Self::Float16 | Self::Bfloat16 => 2,
             Self::Int32 | Self::Float32 => 4,
             Self::Int64 => 8,
         }
@@ -53,6 +54,7 @@ impl TryFrom<&str> for Dtype {
             "bool" => Ok(Self::Bool),
             "uint8" => Ok(Self::Uint8),
             "float8_e4m3fn" => Ok(Self::Float8E4m3fn),
+            "int16" => Ok(Self::Int16),
             "int32" => Ok(Self::Int32),
             "int64" => Ok(Self::Int64),
             "float32" => Ok(Self::Float32),

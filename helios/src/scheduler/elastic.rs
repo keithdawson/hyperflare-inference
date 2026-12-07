@@ -269,6 +269,16 @@ const PRIOR_ERGO_EXL3_EP4_PREFILL_HIGH: f64 = 3500.0; // S = 58 (6 cold exp/GPU 
 const PRIOR_ERGO_EXL3_EP4_PREFILL_MID: f64 = 2200.0; // S ~ 40 (24 cold exp/GPU)
 const PRIOR_ERGO_EXL3_EP4_PREFILL_LOW: f64 = 1300.0; // S = 24 (40 cold exp/GPU)
 
+// Calibrated 4x RTX PRO 6000 Blackwell SM120 Ergo EP4 + Dual-Socket EPYC 9665 MXFP4 CPU-offload
+// hybrid priors (~650 GB/s dual-socket DDR5, intermediate split 2048+2048 -> ~55 us/expert, running
+// in parallel with GPU hot EXL3 experts). At S=48-50 T_CPU_cold <= T_GPU_hot (near all-VRAM speed);
+// at S=36 (~2.4M GPU KV) and S=20 (~4.0M GPU KV) decode stays 2.2-2.6x faster than shared 52 GB/s
+// PCIe paging, allowing Elastic VMM to trade upper bands for long-context KV cleanly. Prefill remains
+// 100% GPU 2-MB ping-pong streaming (CPU idle during prefill).
+const PRIOR_ERGO_EXL3_EP4_CPU_DECODE_HIGH: [f64; 6] = [88.0, 205.0, 305.0, 395.0, 475.0, 560.0]; // S = 48-50 (equilibrium)
+const PRIOR_ERGO_EXL3_EP4_CPU_DECODE_MID: [f64; 6] = [62.0, 128.0, 170.0, 205.0, 235.0, 275.0]; // S ~ 36 (~2.4M KV)
+const PRIOR_ERGO_EXL3_EP4_CPU_DECODE_LOW: [f64; 6] = [40.0, 78.0, 102.0, 122.0, 140.0, 165.0]; // S = 20 (~4.0M KV)
+
 #[derive(Clone, Copy)]
 struct PriorCurves {
     decode_high: [f64; 6],
@@ -280,8 +290,22 @@ struct PriorCurves {
     knee_ratio: f64,
 }
 
+fn cpu_moe_offload_enabled() -> bool {
+    std::env::var("FLARE_ERGO_CPU_MOE_SHM_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
 fn select_prior_curves(manifest: &ElasticManifest) -> PriorCurves {
+    select_prior_curves_with_cpu_offload(manifest, cpu_moe_offload_enabled())
+}
+
+fn select_prior_curves_with_cpu_offload(
+    manifest: &ElasticManifest,
+    cpu_offload: bool,
+) -> PriorCurves {
     // Ergo EP8 (32 routed experts/GPU, e.g. Mia-AiLab EXL3 2.5 bpw S in [12..29]),
+    // Ergo EP4 (64 routed experts/GPU, PCIe paging OR dual-socket MXFP4 CPU offload),
     // Ergo-TFQ-Balanced v9b-EP2xTP4 (128 experts/socket, S <= 96),
     // Ergo-TFQ-Balanced TP8 (256 experts, partial VRAM LRU S <= 200),
     // vs Step-5 (352 experts).
@@ -296,14 +320,26 @@ fn select_prior_curves(manifest: &ElasticManifest) -> PriorCurves {
             knee_ratio: 0.5,
         }
     } else if manifest.num_experts == 64 && manifest.max_slots <= manifest.num_experts {
-        PriorCurves {
-            decode_high: PRIOR_ERGO_EXL3_EP4_DECODE_HIGH,
-            decode_mid: PRIOR_ERGO_EXL3_EP4_DECODE_MID,
-            decode_low: PRIOR_ERGO_EXL3_EP4_DECODE_LOW,
-            prefill_high: PRIOR_ERGO_EXL3_EP4_PREFILL_HIGH,
-            prefill_mid: PRIOR_ERGO_EXL3_EP4_PREFILL_MID,
-            prefill_low: PRIOR_ERGO_EXL3_EP4_PREFILL_LOW,
-            knee_ratio: 0.5,
+        if cpu_offload {
+            PriorCurves {
+                decode_high: PRIOR_ERGO_EXL3_EP4_CPU_DECODE_HIGH,
+                decode_mid: PRIOR_ERGO_EXL3_EP4_CPU_DECODE_MID,
+                decode_low: PRIOR_ERGO_EXL3_EP4_CPU_DECODE_LOW,
+                prefill_high: PRIOR_ERGO_EXL3_EP4_PREFILL_HIGH,
+                prefill_mid: PRIOR_ERGO_EXL3_EP4_PREFILL_MID,
+                prefill_low: PRIOR_ERGO_EXL3_EP4_PREFILL_LOW,
+                knee_ratio: 0.5,
+            }
+        } else {
+            PriorCurves {
+                decode_high: PRIOR_ERGO_EXL3_EP4_DECODE_HIGH,
+                decode_mid: PRIOR_ERGO_EXL3_EP4_DECODE_MID,
+                decode_low: PRIOR_ERGO_EXL3_EP4_DECODE_LOW,
+                prefill_high: PRIOR_ERGO_EXL3_EP4_PREFILL_HIGH,
+                prefill_mid: PRIOR_ERGO_EXL3_EP4_PREFILL_MID,
+                prefill_low: PRIOR_ERGO_EXL3_EP4_PREFILL_LOW,
+                knee_ratio: 0.5,
+            }
         }
     } else if manifest.num_experts == 128 && manifest.max_slots <= 96 {
         PriorCurves {
@@ -2007,5 +2043,59 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn ergo_exl3_ep4_cpu_offload_priors_monotonic_and_dominate_pcie() {
+        let kv_unit_bytes = 1_703_936u64;
+        let band_bytes = 63u64 * 20 * 1024 * 1024;
+        let min_slots = 36u32;
+        let max_slots = 48u32;
+        let base_pages = 9_680u32; // ~1.24M base KV at S=48
+        let base_bytes = u64::from(base_pages) * kv_unit_bytes;
+        let num_bands = max_slots - min_slots;
+        let total_pages = (base_bytes + u64::from(num_bands) * band_bytes) / kv_unit_bytes;
+        let mut cursor = base_bytes;
+        let mut bands = Vec::with_capacity(num_bands as usize);
+        for k in 0..num_bands {
+            let band_id = num_bands - 1 - k;
+            let byte_lo = cursor;
+            let byte_hi = cursor + band_bytes;
+            let page_lo = (byte_lo / kv_unit_bytes).min(total_pages) as u32;
+            let page_hi = byte_hi.div_ceil(kv_unit_bytes).min(total_pages) as u32;
+            bands.push(ElasticBandSpec {
+                band_id,
+                slot_start: min_slots + band_id,
+                slot_end: min_slots + band_id + 1,
+                kv_pages: page_lo..page_hi,
+            });
+            cursor = byte_hi;
+        }
+        let manifest = ElasticManifest {
+            num_experts: 64,
+            min_slots,
+            max_slots,
+            initial_active_slots: max_slots,
+            kv_unit_bytes,
+            page_tokens: 128,
+            base_kv_pages: base_pages,
+            bands,
+            layers: (1..64u32).collect(),
+        };
+
+        let pcie = select_prior_curves_with_cpu_offload(&manifest, false);
+        let cpu = select_prior_curves_with_cpu_offload(&manifest, true);
+        assert_eq!(pcie.decode_high, PRIOR_ERGO_EXL3_EP4_DECODE_HIGH);
+        assert_eq!(cpu.decode_high, PRIOR_ERGO_EXL3_EP4_CPU_DECODE_HIGH);
+        assert_eq!(cpu.decode_mid, PRIOR_ERGO_EXL3_EP4_CPU_DECODE_MID);
+        assert_eq!(cpu.decode_low, PRIOR_ERGO_EXL3_EP4_CPU_DECODE_LOW);
+        assert_eq!(cpu.prefill_high, pcie.prefill_high);
+        for i in 0..6 {
+            assert!(cpu.decode_high[i] > cpu.decode_mid[i]);
+            assert!(cpu.decode_mid[i] > cpu.decode_low[i]);
+            // Dual-socket 650 GB/s CPU offload must strictly outperform 52 GB/s PCIe paging at mid/low S.
+            assert!(cpu.decode_mid[i] > pcie.decode_mid[i]);
+            assert!(cpu.decode_low[i] > 2.0 * pcie.decode_low[i]);
+        }
     }
 }

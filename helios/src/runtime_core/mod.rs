@@ -80,7 +80,336 @@ pub use selection::LoadOptions;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
+
+const ERGO_CPU_MOE_MAILBOX_NAME: &str = "ergo_cpu_moe_mailbox";
+const ERGO_CPU_MOE_HOT_MASKS_NAME: &str = "ergo_cpu_moe_hot_masks";
+#[allow(dead_code)]
+const ERGO_CPU_MOE_MAGIC: u32 = 0x4543_5055; // "ECPU"
+#[allow(dead_code)]
+const ERGO_CPU_MOE_VERSION: u32 = 2;
+#[allow(dead_code)]
+const ERGO_CPU_MOE_HIDDEN: u32 = 8192;
+#[allow(dead_code)]
+const ERGO_CPU_MOE_MAX_TOKENS: u32 = 128;
+#[allow(dead_code)]
+const ERGO_CPU_MOE_MAX_ROUTES: u32 = 1024;
+#[allow(dead_code)]
+const ERGO_CPU_MOE_DEFAULT_TIMEOUT_NS: u64 = 250_000_000; // 250 ms (M5)
+#[allow(dead_code)]
+const ERGO_CPU_MOE_OFF_REQ: usize = 64;
+#[allow(dead_code)]
+const ERGO_CPU_MOE_OFF_READY: usize = 128;
+#[allow(dead_code)]
+const ERGO_CPU_MOE_OFF_STATS: usize = 192;
+#[allow(dead_code)]
+const ERGO_CPU_MOE_OFF_RUNTIME_CFG: usize = 256;
+#[allow(dead_code)]
+const ERGO_CPU_MOE_RUNTIME_CFG_MAGIC: u32 = 0x4F56_4631; // "OVF1"
+
+#[allow(dead_code)]
+fn ergo_cpu_moe_session_id() -> u64 {
+    static SESSION: OnceLock<u64> = OnceLock::new();
+    *SESSION.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        let pid = u64::from(std::process::id());
+        let id = nanos ^ (pid.rotate_left(32)) ^ 0x9E37_79B9_7F4A_7C15;
+        if id == 0 { 1 } else { id }
+    })
+}
+
+pub(super) fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key).ok().and_then(|v| {
+        let t = v.trim();
+        if t.is_empty() { None } else { Some(t.to_owned()) }
+    })
+}
+
+#[allow(dead_code)]
+fn env_f32_or(key: &str, default: f32) -> f32 {
+    env_nonempty(key)
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(default)
+}
+
+#[allow(dead_code)]
+fn env_u32_or(key: &str, default: u32) -> u32 {
+    env_nonempty(key)
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+#[allow(dead_code)]
+fn env_flag_enabled(key: &str) -> bool {
+    env_nonempty(key).is_some_and(|v| {
+        !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// Per-rank watchdog state for B1 attach handshake, timeout/error telemetry, and automatic re-arm.
+#[allow(dead_code)]
+struct ErgoCpuMoeWatchdogState {
+    rank: usize,
+    session_id: u64,
+    armed_once: bool,
+    last_hb_at_disable: u64,
+    was_disabled: bool,
+    last_timeouts: u32,
+    last_errors: u32,
+}
+
+#[allow(dead_code)]
+impl ErgoCpuMoeWatchdogState {
+    fn new(rank: usize, session_id: u64) -> Self {
+        Self {
+            rank,
+            session_id,
+            armed_once: false,
+            last_hb_at_disable: 0,
+            was_disabled: true,
+            last_timeouts: 0,
+            last_errors: 0,
+        }
+    }
+
+    /// Single poll tick over the mapped 4 KiB header of `ergo_cpu_moe_mailbox`.
+    /// Returns `true` iff this tick transitioned `ctrl.enabled` from 0 -> 1.
+    unsafe fn poll_once(&mut self, base: *mut u8) -> bool {
+        unsafe {
+            let enabled_atom = &*(base.add(8) as *const AtomicU32);
+            let req_seq_atom = &*(base.add(ERGO_CPU_MOE_OFF_REQ) as *const AtomicU64);
+            let ready_seq_atom = &*(base.add(ERGO_CPU_MOE_OFF_READY) as *const AtomicU64);
+            let stats = base.add(ERGO_CPU_MOE_OFF_STATS);
+            let attached_sid = (&*(stats.add(0) as *const AtomicU64)).load(Ordering::Acquire);
+            let hb_ns = (&*(stats.add(8) as *const AtomicU64)).load(Ordering::Acquire);
+            let timeouts = (&*(stats.add(24) as *const AtomicU32)).load(Ordering::Acquire);
+            let errors = (&*(stats.add(28) as *const AtomicU32)).load(Ordering::Acquire);
+            let rearm_atom = &*(stats.add(32) as *const AtomicU32);
+
+            if timeouts > self.last_timeouts {
+                eprintln!(
+                    "[helios] WARN: ergo-cpu-moe rank {} GPU wait timed out (timeouts={}, errors={}); \
+                     running GPU PCIe fallback until daemon heartbeat advances and catches up",
+                    self.rank, timeouts, errors
+                );
+                self.last_timeouts = timeouts;
+            }
+            if errors > self.last_errors {
+                eprintln!(
+                    "[helios] WARN: ergo-cpu-moe rank {} daemon reported error status (errors={}); \
+                     GPU took per-layer PCIe fallback",
+                    self.rank, errors
+                );
+                self.last_errors = errors;
+            }
+
+            let cur_enabled = enabled_atom.load(Ordering::Acquire);
+            if cur_enabled != 0 {
+                self.was_disabled = false;
+                self.armed_once = true;
+                return false;
+            }
+
+            if !self.was_disabled {
+                self.was_disabled = true;
+                self.last_hb_at_disable = hb_ns;
+                return false;
+            }
+
+            if attached_sid == self.session_id && hb_ns > self.last_hb_at_disable {
+                let req_seq = req_seq_atom.load(Ordering::Acquire);
+                let ready_seq = ready_seq_atom.load(Ordering::Acquire);
+                if ready_seq >= req_seq {
+                    let rearms = if self.armed_once {
+                        rearm_atom.fetch_add(1, Ordering::AcqRel) + 1
+                    } else {
+                        rearm_atom.load(Ordering::Acquire)
+                    };
+                    enabled_atom.store(1, Ordering::Release);
+                    self.was_disabled = false;
+                    self.armed_once = true;
+                    eprintln!(
+                        "[helios] ergo-cpu-moe rank {} {} (session=0x{:016x}, seq={}, timeouts={}, errors={}, rearms={})",
+                        self.rank,
+                        if rearms > 0 { "re-armed" } else { "attached & enabled" },
+                        self.session_id,
+                        ready_seq,
+                        timeouts,
+                        errors,
+                        rearms
+                    );
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct ErgoCpuMoeWatchdog {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[allow(dead_code)]
+impl ErgoCpuMoeWatchdog {
+    fn spawn(base: usize, rank: usize, session_id: u64, initial_state: ErgoCpuMoeWatchdogState) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let mut st = initial_state;
+        let handle = std::thread::Builder::new()
+            .name(format!("ergo-cpu-moe-wd-{rank}"))
+            .spawn(move || {
+                let mut warn_ticks: u32 = 0;
+                while !stop_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    unsafe {
+                        let _ = st.poll_once(base as *mut u8);
+                    }
+                    if st.was_disabled && !st.armed_once {
+                        warn_ticks += 1;
+                        if warn_ticks % 50 == 0 {
+                            eprintln!(
+                                "[helios] WARN: ergo-cpu-moe rank {} still waiting for daemon attach (session=0x{:016x}); \
+                                 serving via GPU PCIe fallback",
+                                rank, session_id
+                            );
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Initialize the Ergo hybrid CPU-MoE mailbox header (cache line 0) and runtime config
+/// (cache line 4) after the backing region has been zeroed, perform B1 attach handshake,
+/// and return an active watchdog when `cpu_shm_active` is true.
+#[allow(dead_code)]
+unsafe fn init_ergo_cpu_moe_mailbox(
+    base: *mut u8,
+    nbytes: usize,
+    rank: usize,
+    cpu_shm_active: bool,
+) -> Option<ErgoCpuMoeWatchdog> {
+    if base.is_null() || nbytes < 4096 {
+        return None;
+    }
+    unsafe {
+        std::ptr::write_bytes(base, 0, 4096);
+        let cfg = base.add(ERGO_CPU_MOE_OFF_RUNTIME_CFG);
+        let ovf_enabled = env_flag_enabled("FLARE_ERGO_CPU_MOE_OVERFLOW");
+        let ovf_max = if ovf_enabled {
+            env_u32_or("FLARE_ERGO_CPU_MOE_OVERFLOW_MAX", 4).min(16)
+        } else {
+            0
+        };
+        let a_gpu = env_f32_or("FLARE_ERGO_CPU_MOE_A_GPU", 20.2);
+        let b_gpu = env_f32_or("FLARE_ERGO_CPU_MOE_B_GPU", 1.2);
+        let a_cpu = env_f32_or("FLARE_ERGO_CPU_MOE_A_CPU", 60.0);
+        let b_cpu = env_f32_or("FLARE_ERGO_CPU_MOE_B_CPU", 2.5);
+        let sync_us = env_f32_or("FLARE_ERGO_CPU_MOE_SYNC_US", 20.0);
+        let use_sens: u32 = u32::from(env_nonempty("FLARE_ERGO_CPU_MOE_SENSITIVITY_FILE").is_some());
+        let route_log: u32 = u32::from(env_nonempty("FLARE_ERGO_ROUTE_LOG").is_some());
+
+        std::ptr::write_unaligned(cfg.add(0) as *mut u32, ERGO_CPU_MOE_RUNTIME_CFG_MAGIC);
+        std::ptr::write_unaligned(cfg.add(4) as *mut u32, ovf_max);
+        std::ptr::write_unaligned(cfg.add(8) as *mut f32, a_gpu);
+        std::ptr::write_unaligned(cfg.add(12) as *mut f32, b_gpu);
+        std::ptr::write_unaligned(cfg.add(16) as *mut f32, a_cpu);
+        std::ptr::write_unaligned(cfg.add(20) as *mut f32, b_cpu);
+        std::ptr::write_unaligned(cfg.add(24) as *mut f32, sync_us);
+        std::ptr::write_unaligned(cfg.add(28) as *mut u32, use_sens);
+        std::ptr::write_unaligned(cfg.add(32) as *mut u32, route_log);
+
+        if cpu_shm_active {
+            let world_size = env_u32_or("FLARE_ERGO_CPU_MOE_WORLD_SIZE", 4);
+            let timeout_ns = env_nonempty("FLARE_ERGO_CPU_MOE_TIMEOUT_MS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|ms| ms.saturating_mul(1_000_000))
+                .unwrap_or(ERGO_CPU_MOE_DEFAULT_TIMEOUT_NS);
+            let session_id = ergo_cpu_moe_session_id();
+            let require_attach = env_flag_enabled("FLARE_ERGO_CPU_MOE_REQUIRE_ATTACH");
+
+            std::ptr::write_unaligned(base.add(4) as *mut u32, ERGO_CPU_MOE_VERSION);
+            (&*(base.add(8) as *const AtomicU32)).store(0, Ordering::Relaxed);
+            std::ptr::write_unaligned(base.add(12) as *mut u32, rank as u32);
+            std::ptr::write_unaligned(base.add(16) as *mut u32, world_size);
+            std::ptr::write_unaligned(base.add(20) as *mut u32, ERGO_CPU_MOE_HIDDEN);
+            std::ptr::write_unaligned(base.add(24) as *mut u32, ERGO_CPU_MOE_MAX_TOKENS);
+            std::ptr::write_unaligned(base.add(28) as *mut u32, ERGO_CPU_MOE_MAX_ROUTES);
+            std::ptr::write_unaligned(base.add(40) as *mut u64, timeout_ns);
+            (&*(base.add(32) as *const AtomicU64)).store(session_id, Ordering::Release);
+            (&*(base.add(0) as *const AtomicU32)).store(ERGO_CPU_MOE_MAGIC, Ordering::Release);
+
+            let mut wd_state = ErgoCpuMoeWatchdogState::new(rank, session_id);
+            let start = std::time::Instant::now();
+            let mut last_log = start;
+            let mut attached = false;
+            loop {
+                if wd_state.poll_once(base) {
+                    attached = true;
+                    break;
+                }
+                if !require_attach && start.elapsed() >= std::time::Duration::from_millis(250) {
+                    break;
+                }
+                if require_attach && last_log.elapsed() >= std::time::Duration::from_secs(2) {
+                    eprintln!(
+                        "[helios] FLARE_ERGO_CPU_MOE_REQUIRE_ATTACH=1: waiting for ergo-cpu-moe daemon to attach rank {} (session=0x{:016x})...",
+                        rank, session_id
+                    );
+                    last_log = std::time::Instant::now();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !attached {
+                eprintln!(
+                    "[helios] WARN: ergo-cpu-moe daemon not yet attached on rank {} after 250ms (session=0x{:016x}); \
+                     running GPU PCIe fallback and polling in background until daemon attaches",
+                    rank, session_id
+                );
+            }
+            return Some(ErgoCpuMoeWatchdog::spawn(base as usize, rank, session_id, wd_state));
+        }
+        None
+    }
+}
+
+#[allow(dead_code)]
+pub(super) unsafe fn disable_ergo_cpu_moe_mailbox(base: *mut u8, nbytes: usize) {
+    if base.is_null() || nbytes < 64 {
+        return;
+    }
+    unsafe {
+        if std::ptr::read_unaligned(base as *const u32) == ERGO_CPU_MOE_MAGIC {
+            let enabled_ptr = &*(base.add(8) as *const AtomicU32);
+            enabled_ptr.store(0, Ordering::Release);
+        }
+    }
+}
 
 use crate::{
     BufferSpan, GraphBundle, Result,
@@ -144,6 +473,8 @@ pub struct NativeResources {
     host_mappings: Vec<(u64, usize)>,
     green_partition: Option<persistent_worker::GreenContextPartition>,
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
+    #[allow(dead_code)]
+    cpu_moe_watchdog: Option<ErgoCpuMoeWatchdog>,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -627,6 +958,7 @@ impl NativeResources {
                 host_mappings: Vec::new(),
                 green_partition: None,
                 persistent_worker: None,
+                cpu_moe_watchdog: None,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -849,44 +1181,142 @@ impl NativeResources {
                         Memory::MappedHost => {
                             #[cfg(unix)]
                             {
-                                // On Linux with a P2P-unlocked NVIDIA driver supporting 2 MiB hugetlb pinning, prefer
-                                // explicit MAP_HUGETLB | MAP_HUGE_2MB when 2 MiB aligned (clean
-                                // fallback to regular anonymous mmap if no hugepages are reserved).
-                                // Avoid madvise(MADV_HUGEPAGE) by default because Linux's
-                                // defrag=madvise triggers massive synchronous compact_stall hangs
-                                // when OS page cache is warm while NVIDIA's driver maps THP as
-                                // 4 KiB GPU PTEs anyway.
-                                #[cfg(target_os = "linux")]
-                                let (mapped, used_hugetlb) = {
-                                    const HUGE_2M: usize = 2 << 20;
-                                    const MAP_HUGE_2MB: libc::c_int = 21 << 26;
-                                    let want_hugetlb = std::env::var("FLARE_MAPPED_HOST_HUGETLB")
-                                        .map(|v| v != "0")
-                                        .unwrap_or(true);
-                                    let aligned_2m = (address as usize) % HUGE_2M == 0
-                                        && allocation.nbytes >= HUGE_2M
-                                        && allocation.nbytes % HUGE_2M == 0;
-                                    let mut ptr = libc::MAP_FAILED;
-                                    let mut hugetlb = false;
-                                    if want_hugetlb && aligned_2m {
-                                        ptr = libc::mmap(
-                                            address as Handle,
-                                            allocation.nbytes,
-                                            libc::PROT_READ | libc::PROT_WRITE,
-                                            libc::MAP_PRIVATE
-                                                | libc::MAP_ANONYMOUS
-                                                | libc::MAP_FIXED_NOREPLACE
-                                                | libc::MAP_HUGETLB
-                                                | MAP_HUGE_2MB,
-                                            -1,
-                                            0,
-                                        );
-                                        if ptr == address as Handle {
-                                            hugetlb = true;
-                                        }
+                                // M6: Assert CPU-MoE shared regions have zero stored payload bytes so
+                                // payload restore can never overwrite magic/enabled or hot_masks.
+                                let is_cpu_mailbox = allocation.name == ERGO_CPU_MOE_MAILBOX_NAME;
+                                let is_cpu_hot_masks = allocation.name == ERGO_CPU_MOE_HOT_MASKS_NAME;
+                                if (is_cpu_mailbox || is_cpu_hot_masks) && allocation.stored_bytes() != 0 {
+                                    return Err(invalid(format!(
+                                        "{} must have stored_bytes == 0 in .core archive, got {}",
+                                        allocation.name,
+                                        allocation.stored_bytes()
+                                    )));
+                                }
+                                let cpu_moe_shm_path = if is_cpu_mailbox || is_cpu_hot_masks {
+                                    env_nonempty("FLARE_ERGO_CPU_MOE_SHM_DIR").map(|shm_dir| {
+                                        let fname = if is_cpu_mailbox {
+                                            format!("rank_{}.bin", self.rank)
+                                        } else {
+                                            "hot_masks.bin".to_owned()
+                                        };
+                                        (shm_dir, fname)
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some((shm_dir, fname)) = cpu_moe_shm_path {
+                                    std::fs::create_dir_all(&shm_dir).map_err(|err| {
+                                        invalid(format!(
+                                            "cannot create FLARE_ERGO_CPU_MOE_SHM_DIR {shm_dir:?}: {err}"
+                                        ))
+                                    })?;
+                                    let file_path = format!("{shm_dir}/{fname}");
+                                    let c_path = CString::new(file_path.as_str()).map_err(|_| {
+                                        invalid(format!("invalid CPU MoE mailbox path {file_path:?}"))
+                                    })?;
+                                    let fd = libc::open(
+                                        c_path.as_ptr(),
+                                        libc::O_RDWR | libc::O_CREAT,
+                                        0o666 as libc::c_uint,
+                                    );
+                                    if fd < 0 {
+                                        return Err(invalid(format!(
+                                            "cannot open CPU MoE mailbox {file_path:?}: {}",
+                                            std::io::Error::last_os_error()
+                                        )));
                                     }
-                                    if !hugetlb {
-                                        ptr = libc::mmap(
+                                    if libc::ftruncate(fd, allocation.nbytes as libc::off_t) != 0 {
+                                        let err = std::io::Error::last_os_error();
+                                        libc::close(fd);
+                                        return Err(invalid(format!(
+                                            "ftruncate({file_path:?}, {}) failed: {err}",
+                                            allocation.nbytes
+                                        )));
+                                    }
+                                    let mapped = libc::mmap(
+                                        address as Handle,
+                                        allocation.nbytes,
+                                        libc::PROT_READ | libc::PROT_WRITE,
+                                        libc::MAP_SHARED | libc::MAP_FIXED_NOREPLACE,
+                                        fd,
+                                        0,
+                                    );
+                                    libc::close(fd);
+                                    if mapped != address as Handle {
+                                        return Err(invalid(format!(
+                                            "CPU MoE mailbox mmap collision at {address:#x}: {}",
+                                            std::io::Error::last_os_error()
+                                        )));
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        // Sidecar mailbox lives on NUMA node 0 (master coordinator socket).
+                                        crate::numa::bind_memory_preferred(
+                                            mapped as usize,
+                                            allocation.nbytes,
+                                            Some(0),
+                                        );
+                                    }
+                                    let status =
+                                        (driver.host_register)(mapped, allocation.nbytes, 2);
+                                    if status != 0 {
+                                        libc::munmap(mapped, allocation.nbytes);
+                                    }
+                                    driver.check("cuMemHostRegister_v2", status)?;
+                                } else {
+                                    // On Linux with a P2P-unlocked NVIDIA driver supporting 2 MiB hugetlb pinning, prefer
+                                    // explicit MAP_HUGETLB | MAP_HUGE_2MB when 2 MiB aligned (clean
+                                    // fallback to regular anonymous mmap if no hugepages are reserved).
+                                    // Avoid madvise(MADV_HUGEPAGE) by default because Linux's
+                                    // defrag=madvise triggers massive synchronous compact_stall hangs
+                                    // when OS page cache is warm while NVIDIA's driver maps THP as
+                                    // 4 KiB GPU PTEs anyway.
+                                    #[cfg(target_os = "linux")]
+                                    let (mapped, used_hugetlb) = {
+                                        const HUGE_2M: usize = 2 << 20;
+                                        const MAP_HUGE_2MB: libc::c_int = 21 << 26;
+                                        let want_hugetlb = std::env::var("FLARE_MAPPED_HOST_HUGETLB")
+                                            .map(|v| v != "0")
+                                            .unwrap_or(true);
+                                        let aligned_2m = (address as usize) % HUGE_2M == 0
+                                            && allocation.nbytes >= HUGE_2M
+                                            && allocation.nbytes % HUGE_2M == 0;
+                                        let mut ptr = libc::MAP_FAILED;
+                                        let mut hugetlb = false;
+                                        if want_hugetlb && aligned_2m {
+                                            ptr = libc::mmap(
+                                                address as Handle,
+                                                allocation.nbytes,
+                                                libc::PROT_READ | libc::PROT_WRITE,
+                                                libc::MAP_PRIVATE
+                                                    | libc::MAP_ANONYMOUS
+                                                    | libc::MAP_FIXED_NOREPLACE
+                                                    | libc::MAP_HUGETLB
+                                                    | MAP_HUGE_2MB,
+                                                -1,
+                                                0,
+                                            );
+                                            if ptr == address as Handle {
+                                                hugetlb = true;
+                                            }
+                                        }
+                                        if !hugetlb {
+                                            ptr = libc::mmap(
+                                                address as Handle,
+                                                allocation.nbytes,
+                                                libc::PROT_READ | libc::PROT_WRITE,
+                                                libc::MAP_PRIVATE
+                                                    | libc::MAP_ANONYMOUS
+                                                    | libc::MAP_FIXED_NOREPLACE,
+                                                -1,
+                                                0,
+                                            );
+                                        }
+                                        (ptr, hugetlb)
+                                    };
+                                    #[cfg(not(target_os = "linux"))]
+                                    let (mapped, used_hugetlb) = (
+                                        libc::mmap(
                                             address as Handle,
                                             allocation.nbytes,
                                             libc::PROT_READ | libc::PROT_WRITE,
@@ -895,69 +1325,58 @@ impl NativeResources {
                                                 | libc::MAP_FIXED_NOREPLACE,
                                             -1,
                                             0,
-                                        );
-                                    }
-                                    (ptr, hugetlb)
-                                };
-                                #[cfg(not(target_os = "linux"))]
-                                let (mapped, used_hugetlb) = (
-                                    libc::mmap(
-                                        address as Handle,
-                                        allocation.nbytes,
-                                        libc::PROT_READ | libc::PROT_WRITE,
-                                        libc::MAP_PRIVATE
-                                            | libc::MAP_ANONYMOUS
-                                            | libc::MAP_FIXED_NOREPLACE,
-                                        -1,
-                                        0,
-                                    ),
-                                    false,
-                                );
-                                if mapped != address as Handle {
-                                    return Err(invalid(format!(
-                                        "host address collision at {address:#x}: {}",
-                                        std::io::Error::last_os_error()
-                                    )));
-                                }
-                                #[cfg(target_os = "linux")]
-                                let _pin = {
-                                    let want_thp = std::env::var("FLARE_MAPPED_HOST_THP")
-                                        .map(|v| v == "1")
-                                        .unwrap_or(false);
-                                    if !used_hugetlb
-                                        && want_thp
-                                        && allocation.nbytes >= (2 << 20)
-                                    {
-                                        let _ = libc::madvise(
-                                            mapped,
-                                            allocation.nbytes,
-                                            libc::MADV_HUGEPAGE,
-                                        );
-                                    }
-                                    let numa = crate::numa::device_numa_node(self.device);
-                                    crate::numa::bind_memory_preferred(
-                                        mapped as usize,
-                                        allocation.nbytes,
-                                        numa,
+                                        ),
+                                        false,
                                     );
-                                    crate::numa::pin_scope(numa, "flare-mapped-host-pin")
-                                };
-                                let _ = used_hugetlb;
-                                // Registration does not pin host memory for an integrated GPU, and a
-                                // swapped-out page turns each GPU access during replay into a fault.
-                                if self.integrated && libc::mlock(mapped, allocation.nbytes) != 0 {
-                                    let error = std::io::Error::last_os_error();
-                                    libc::munmap(mapped, allocation.nbytes);
-                                    return Err(invalid(format!(
-                                        "cannot lock {} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK",
-                                        allocation.nbytes
-                                    )));
+                                    if mapped != address as Handle {
+                                        return Err(invalid(format!(
+                                            "host address collision at {address:#x}: {}",
+                                            std::io::Error::last_os_error()
+                                        )));
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    let _pin = {
+                                        let want_thp = std::env::var("FLARE_MAPPED_HOST_THP")
+                                            .map(|v| v == "1")
+                                            .unwrap_or(false);
+                                        if !used_hugetlb
+                                            && want_thp
+                                            && allocation.nbytes >= (2 << 20)
+                                        {
+                                            let _ = libc::madvise(
+                                                mapped,
+                                                allocation.nbytes,
+                                                libc::MADV_HUGEPAGE,
+                                            );
+                                        }
+                                        let numa = crate::numa::device_numa_node(self.device);
+                                        crate::numa::bind_memory_preferred(
+                                            mapped as usize,
+                                            allocation.nbytes,
+                                            numa,
+                                        );
+                                        crate::numa::pin_scope(numa, "flare-mapped-host-pin")
+                                    };
+                                    let _ = used_hugetlb;
+                                    // Registration does not pin host memory for an integrated GPU, and a
+                                    // swapped-out page turns each GPU access during replay into a fault.
+                                    if self.integrated
+                                        && libc::mlock(mapped, allocation.nbytes) != 0
+                                    {
+                                        let error = std::io::Error::last_os_error();
+                                        libc::munmap(mapped, allocation.nbytes);
+                                        return Err(invalid(format!(
+                                            "cannot lock {} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK",
+                                            allocation.nbytes
+                                        )));
+                                    }
+                                    let status =
+                                        (driver.host_register)(mapped, allocation.nbytes, 2);
+                                    if status != 0 {
+                                        libc::munmap(mapped, allocation.nbytes);
+                                    }
+                                    driver.check("cuMemHostRegister_v2", status)?;
                                 }
-                                let status = (driver.host_register)(mapped, allocation.nbytes, 2);
-                                if status != 0 {
-                                    libc::munmap(mapped, allocation.nbytes);
-                                }
-                                driver.check("cuMemHostRegister_v2", status)?;
                             }
                         }
                         // The owning rank maps peer storage and grants this rank access.
@@ -1018,6 +1437,28 @@ impl NativeResources {
                             (driver.zero)(address, 0, allocation.nbytes),
                         )?,
                         Memory::Peer => {}
+                    }
+                }
+                if allocation.name == ERGO_CPU_MOE_HOT_MASKS_NAME
+                    && matches!(allocation.memory, Memory::MappedHost)
+                {
+                    // H6: Initialize 4 KiB cross-rank hot_masks table to ~0ULL (all-hot prior to step 1).
+                    if self.rank == 0 || allocation.stored_bytes() == 0 {
+                        std::ptr::write_bytes(address as *mut u8, 0xFF, allocation.nbytes);
+                    }
+                }
+                if allocation.name == ERGO_CPU_MOE_MAILBOX_NAME
+                    && matches!(allocation.memory, Memory::MappedHost)
+                {
+                    #[cfg(unix)]
+                    {
+                        let cpu_shm_active = env_nonempty("FLARE_ERGO_CPU_MOE_SHM_DIR").is_some();
+                        self.cpu_moe_watchdog = init_ergo_cpu_moe_mailbox(
+                            address as *mut u8,
+                            allocation.nbytes,
+                            self.rank,
+                            cpu_shm_active,
+                        );
                     }
                 }
                 phase.advance(allocation.nbytes as u64);
@@ -1997,7 +2438,10 @@ impl NativeResources {
             if let Some(worker) = &self.persistent_worker {
                 worker.invalidate_metrics();
             }
-            for (_, allocation) in std::mem::take(&mut self.allocations) {
+            if let Some(mut wd) = self.cpu_moe_watchdog.take() {
+                wd.stop_and_join();
+            }
+            for (_alloc_name, allocation) in std::mem::take(&mut self.allocations) {
                 if allocation.nbytes == 0 {
                     continue;
                 }
@@ -2013,6 +2457,12 @@ impl NativeResources {
                     (Memory::MappedHost, _) => {
                         #[cfg(unix)]
                         {
+                            if _alloc_name == ERGO_CPU_MOE_MAILBOX_NAME {
+                                disable_ergo_cpu_moe_mailbox(
+                                    allocation.address as *mut u8,
+                                    allocation.nbytes,
+                                );
+                            }
                             (self.driver.host_unregister)(allocation.address as Handle);
                             libc::munmap(allocation.address as Handle, allocation.nbytes);
                         }
@@ -2037,6 +2487,16 @@ impl NativeResources {
 
     /// Phase 3 of teardown: destroy green contexts, release VA reservations, and destroy or
     /// release this rank's CUDA context.
+    fn resolve_execution_buffer_addr(&self, core: &Core, name: &str) -> Option<(u64, usize)> {
+        let execution = core.execution.as_ref()?;
+        let buffer = execution.buffers.iter().find(|b| b.name == name)?;
+        let reference = buffer.reference.as_ref()?;
+        let storage = self.allocations.get(&reference.allocation)?;
+        let addr = storage.address.checked_add(reference.offset)?;
+        let nbytes = usize::try_from(buffer.nbytes).ok()?;
+        Some((addr, nbytes))
+    }
+
     pub(super) fn release_reservations_and_context(&mut self) {
         if self.context.is_null() {
             return;
@@ -2447,5 +2907,53 @@ mod peer_usage_tests {
         assert!(worker_stopped);
 
         assert!(stop_rank_workers(|| Ok(()), || Ok(())));
+    }
+
+    #[test]
+    fn ergo_cpu_moe_watchdog_late_attach_timeout_kill_and_rearm() {
+        let mut buf = vec![0u8; 4096];
+        let base = buf.as_mut_ptr();
+        let sid: u64 = 0xCAFE_BABE_1234_5678;
+        let mut wd = ErgoCpuMoeWatchdogState::new(0, sid);
+        unsafe {
+            std::ptr::write_unaligned(base.add(0) as *mut u32, ERGO_CPU_MOE_MAGIC);
+            std::ptr::write_unaligned(base.add(8) as *mut u32, 0u32);
+            std::ptr::write_unaligned(base.add(32) as *mut u64, sid);
+
+            assert!(!wd.poll_once(base));
+            assert_eq!(std::ptr::read_unaligned(base.add(8) as *const u32), 0);
+
+            let stats = base.add(ERGO_CPU_MOE_OFF_STATS);
+            std::ptr::write_unaligned(stats.add(0) as *mut u64, sid);
+            std::ptr::write_unaligned(stats.add(8) as *mut u64, 1_000_000u64);
+            assert!(wd.poll_once(base));
+            assert_eq!(std::ptr::read_unaligned(base.add(8) as *const u32), 1);
+            assert_eq!(std::ptr::read_unaligned(stats.add(32) as *const u32), 0);
+
+            std::ptr::write_unaligned(base.add(ERGO_CPU_MOE_OFF_REQ) as *mut u64, 42u64);
+            std::ptr::write_unaligned(base.add(ERGO_CPU_MOE_OFF_READY) as *mut u64, 41u64);
+            std::ptr::write_unaligned(stats.add(24) as *mut u32, 1u32);
+            std::ptr::write_unaligned(base.add(8) as *mut u32, 0u32);
+
+            assert!(!wd.poll_once(base));
+            assert!(!wd.poll_once(base));
+            assert_eq!(std::ptr::read_unaligned(base.add(8) as *const u32), 0);
+
+            std::ptr::write_unaligned(stats.add(8) as *mut u64, 2_000_000u64);
+            assert!(!wd.poll_once(base));
+            assert_eq!(std::ptr::read_unaligned(base.add(8) as *const u32), 0);
+
+            std::ptr::write_unaligned(base.add(ERGO_CPU_MOE_OFF_READY) as *mut u64, 42u64);
+            assert!(wd.poll_once(base));
+            assert_eq!(std::ptr::read_unaligned(base.add(8) as *const u32), 1);
+            assert_eq!(std::ptr::read_unaligned(stats.add(32) as *const u32), 1);
+        }
+    }
+
+    #[test]
+    fn dtype_int16_parses_for_elastic_freq_table() {
+        let dt = crate::execution::Dtype::try_from("int16").expect("int16 dtype must be accepted");
+        assert_eq!(dt, crate::execution::Dtype::Int16);
+        assert_eq!(dt.size(), 2);
     }
 }

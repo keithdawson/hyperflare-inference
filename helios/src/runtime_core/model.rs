@@ -16,7 +16,218 @@ use super::{
 };
 use crate::{Result, execution::ExecutionManifest, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
-use std::{collections::HashSet, thread};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::Duration,
+};
+
+const ERGO_NUM_MOE_LAYERS: usize = 63;
+const ERGO_NUM_EXPERTS: usize = 256;
+const ERGO_TABLE_ELEMS: usize = ERGO_NUM_MOE_LAYERS * ERGO_NUM_EXPERTS;
+const ERGO_TABLE_BYTES: usize = ERGO_TABLE_ELEMS * 4;
+
+fn parse_ergo_sensitivity_bytes(raw: &[u8]) -> Result<Vec<f32>> {
+    if raw.len() == ERGO_TABLE_BYTES && !raw.starts_with(b"{") && !raw.starts_with(b"[") {
+        let mut out = Vec::with_capacity(ERGO_TABLE_ELEMS);
+        for chunk in raw.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            out.push(if v.is_finite() && v >= 0.0 { v } else { 0.0 });
+        }
+        return Ok(out);
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(raw).map_err(|err| {
+        invalid(format!(
+            "invalid FLARE_ERGO_CPU_MOE_SENSITIVITY_FILE JSON: {err}"
+        ))
+    })?;
+    let mut table = vec![0.0f32; ERGO_TABLE_ELEMS];
+    if let Some(layers_obj) = parsed.get("layers").and_then(|v| v.as_object()) {
+        for layer_1based in 1..=ERGO_NUM_MOE_LAYERS {
+            if let Some(arr) = layers_obj
+                .get(&layer_1based.to_string())
+                .and_then(|v| v.as_array())
+            {
+                let row_off = (layer_1based - 1) * ERGO_NUM_EXPERTS;
+                for (e, val) in arr.iter().take(ERGO_NUM_EXPERTS).enumerate() {
+                    let f = val.as_f64().unwrap_or(0.0) as f32;
+                    table[row_off + e] = if f.is_finite() && f >= 0.0 { f } else { 0.0 };
+                }
+            }
+        }
+        return Ok(table);
+    }
+    if let Some(rows) = parsed
+        .get("table")
+        .and_then(|v| v.as_array())
+        .or_else(|| parsed.as_array())
+    {
+        for (li, row) in rows.iter().take(ERGO_NUM_MOE_LAYERS).enumerate() {
+            if let Some(arr) = row.as_array() {
+                let row_off = li * ERGO_NUM_EXPERTS;
+                for (e, val) in arr.iter().take(ERGO_NUM_EXPERTS).enumerate() {
+                    let f = val.as_f64().unwrap_or(0.0) as f32;
+                    table[row_off + e] = if f.is_finite() && f >= 0.0 { f } else { 0.0 };
+                }
+            }
+        }
+        return Ok(table);
+    }
+    Err(invalid(
+        "FLARE_ERGO_CPU_MOE_SENSITIVITY_FILE must be 63x256 raw f32 or JSON with 'layers'/'table'",
+    ))
+}
+
+fn format_ergo_route_log_json(merged: &[u64], world_size: usize) -> String {
+    let mut layers_map = serde_json::Map::with_capacity(ERGO_NUM_MOE_LAYERS);
+    let mut total_routes = 0u64;
+    for li in 0..ERGO_NUM_MOE_LAYERS {
+        let slice = &merged[li * ERGO_NUM_EXPERTS..(li + 1) * ERGO_NUM_EXPERTS];
+        total_routes += slice.iter().sum::<u64>();
+        let arr = slice
+            .iter()
+            .map(|&v| serde_json::Value::from(v))
+            .collect::<Vec<_>>();
+        layers_map.insert((li + 1).to_string(), serde_json::Value::Array(arr));
+    }
+    serde_json::json!({
+        "format": "ergo-route-log-v1",
+        "world_size": world_size,
+        "num_layers": ERGO_NUM_MOE_LAYERS,
+        "num_experts": ERGO_NUM_EXPERTS,
+        "total_routes": total_routes,
+        "layers": layers_map,
+    })
+    .to_string()
+}
+
+fn write_route_log_atomic(path: &std::path::Path, body: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+struct ErgoRouteLogger {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<thread::JoinHandle<()>>,
+    driver: Arc<super::driver::Driver>,
+    targets: Vec<(usize, u64, usize)>,
+    path: std::path::PathBuf,
+}
+
+impl ErgoRouteLogger {
+    fn snapshot_and_write(
+        driver: &super::driver::Driver,
+        targets: &[(usize, u64, usize)],
+        path: &std::path::Path,
+        sync_copy: bool,
+    ) {
+        let mut merged = vec![0u64; ERGO_TABLE_ELEMS];
+        let mut host_buf = vec![0u32; ERGO_TABLE_ELEMS];
+        let mut any_ok = false;
+        for &(ctx_addr, dev_addr, nbytes) in targets {
+            if nbytes < ERGO_TABLE_BYTES {
+                continue;
+            }
+            host_buf.fill(0);
+            let ok = unsafe {
+                if (driver.context_set)(ctx_addr as super::driver::Handle) != 0 {
+                    false
+                } else if sync_copy {
+                    (driver.download)(host_buf.as_mut_ptr().cast(), dev_addr, ERGO_TABLE_BYTES) == 0
+                } else {
+                    let mut stream = std::ptr::null_mut();
+                    if (driver.stream_create)(&mut stream, 1) != 0 {
+                        false
+                    } else {
+                        let st = (driver.download_async)(
+                            host_buf.as_mut_ptr().cast(),
+                            dev_addr,
+                            ERGO_TABLE_BYTES,
+                            stream,
+                        );
+                        let sy = if st == 0 {
+                            (driver.stream_sync)(stream)
+                        } else {
+                            st
+                        };
+                        let _ = (driver.stream_destroy)(stream);
+                        sy == 0
+                    }
+                }
+            };
+            if ok {
+                any_ok = true;
+                for (dst, &src) in merged.iter_mut().zip(host_buf.iter()) {
+                    *dst = dst.saturating_add(u64::from(src));
+                }
+            }
+        }
+        if any_ok {
+            let body = format_ergo_route_log_json(&merged, targets.len());
+            write_route_log_atomic(path, &body);
+        }
+    }
+
+    fn start(
+        driver: Arc<super::driver::Driver>,
+        targets: Vec<(usize, u64, usize)>,
+        path: std::path::PathBuf,
+        interval: Duration,
+    ) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let bg_stop = stop.clone();
+        let bg_driver = driver.clone();
+        let bg_targets = targets.clone();
+        let bg_path = path.clone();
+        let handle = thread::Builder::new()
+            .name("ergo-route-log".into())
+            .spawn(move || {
+                let (lock, cv) = &*bg_stop;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*guard {
+                    let (g, _) = cv
+                        .wait_timeout(guard, interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+                    Self::snapshot_and_write(&bg_driver, &bg_targets, &bg_path, false);
+                    guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            })
+            .ok();
+        Self {
+            stop,
+            thread: handle,
+            driver,
+            targets,
+            path,
+        }
+    }
+
+    fn stop_and_flush(&mut self) {
+        {
+            let (lock, cv) = &*self.stop;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        Self::snapshot_and_write(&self.driver, &self.targets, &self.path, true);
+    }
+}
 
 pub struct NativeModel {
     pub(super) ranks: Vec<NativeResources>,
@@ -28,6 +239,7 @@ pub struct NativeModel {
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
+    route_logger: Option<ErgoRouteLogger>,
 }
 
 /// The rank this host serves of a model whose ranks run on separate hosts.
@@ -721,6 +933,7 @@ impl NativeModel {
             gpu_codec_cubins,
             cluster,
             roce,
+            route_logger: None,
         };
         unsafe {
             let before_contexts = if matches!(
@@ -1014,6 +1227,55 @@ impl NativeModel {
                 &initial,
                 embedding_host_bytes,
             )?;
+            // Improvement 2.6: optional runtime sensitivity table upload into ergo.cpu_moe_sensitivity.
+            if let Some(sens_path) = super::env_nonempty("FLARE_ERGO_CPU_MOE_SENSITIVITY_FILE") {
+                let raw = std::fs::read(&sens_path).map_err(|err| {
+                    invalid(format!(
+                        "cannot read FLARE_ERGO_CPU_MOE_SENSITIVITY_FILE {sens_path:?}: {err}"
+                    ))
+                })?;
+                let table = parse_ergo_sensitivity_bytes(&raw)?;
+                for (rank, core) in model.ranks.iter().zip(&cores) {
+                    if let Some((addr, nbytes)) =
+                        rank.resolve_execution_buffer_addr(core, "ergo.cpu_moe_sensitivity")
+                        && nbytes >= ERGO_TABLE_BYTES
+                    {
+                        rank.driver.check(
+                            "cuCtxSetCurrent",
+                            (rank.driver.context_set)(rank.context),
+                        )?;
+                        rank.driver.check(
+                            "cuMemcpyHtoD_v2",
+                            (rank.driver.upload)(addr, table.as_ptr().cast(), ERGO_TABLE_BYTES),
+                        )?;
+                    }
+                }
+            }
+            // Improvement 3.4: optional periodic + shutdown merged route logging.
+            if let Some(log_path) = super::env_nonempty("FLARE_ERGO_ROUTE_LOG") {
+                let targets: Vec<(usize, u64, usize)> = model
+                    .ranks
+                    .iter()
+                    .zip(&cores)
+                    .filter_map(|(rank, core)| {
+                        let (addr, nbytes) =
+                            rank.resolve_execution_buffer_addr(core, "ergo.route_log_counts")?;
+                        Some((rank.context as usize, addr, nbytes))
+                    })
+                    .collect();
+                if !targets.is_empty() && !model.ranks.is_empty() {
+                    let secs = super::env_nonempty("FLARE_ERGO_ROUTE_LOG_INTERVAL_SECS")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|&s| s >= 5)
+                        .unwrap_or(300);
+                    model.route_logger = Some(ErgoRouteLogger::start(
+                        model.ranks[0].driver.clone(),
+                        targets,
+                        std::path::PathBuf::from(log_path),
+                        Duration::from_secs(secs),
+                    ));
+                }
+            }
             model.prepare_offload(options, progress, active, planned_offload_host)?;
         }
         Ok(model)
@@ -1229,12 +1491,16 @@ impl Drop for NativeModel {
     fn drop(&mut self) {
         let engram = &mut self.engram;
         let offload = &mut self.offload;
+        let route_logger = &mut self.route_logger;
         let completed = teardown_model_ranks(
             &mut self.ranks,
             NativeResources::drain_execution_context,
             || {
-                // Join background Engram reader threads and tear down host prefix offload while
+                // Flush final route-log counts and join background threads while
                 // `MappedHost` mailboxes and CUDA contexts remain live on every rank.
+                if let Some(mut logger) = route_logger.take() {
+                    logger.stop_and_flush();
+                }
                 engram.clear();
                 offload.reset();
             },
@@ -1242,9 +1508,11 @@ impl Drop for NativeModel {
             |mut rank| rank.release_reservations_and_context(),
         );
         if !completed {
+            let retained_logger = self.route_logger.take();
             let retained_offload = std::mem::take(&mut self.offload);
             let retained_engram = std::mem::take(&mut self.engram);
             let retained = std::mem::take(&mut self.ranks);
+            std::mem::forget(retained_logger);
             std::mem::forget(retained_offload);
             std::mem::forget(retained_engram);
             std::mem::forget(retained);
@@ -1444,6 +1712,7 @@ mod tests {
             cluster: None,
             roce: Vec::new(),
             gpu_codec_cubins: Vec::new(),
+            route_logger: None,
         };
         for prefix_cache in [
             crate::offload::PrefixCacheOffload::default(),
@@ -1988,5 +2257,33 @@ mod identity_tests {
             .unwrap_err()
             .to_string();
         assert!(cluster_err.contains("single-rank"), "{cluster_err}");
+    }
+
+    #[test]
+    fn parse_ergo_sensitivity_and_format_route_log_roundtrip() {
+        let json = r#"{"layers":{"1":[0.25, 0.5], "63":[1.75]}}"#;
+        let parsed = parse_ergo_sensitivity_bytes(json.as_bytes()).unwrap();
+        assert_eq!(parsed.len(), ERGO_TABLE_ELEMS);
+        assert!((parsed[0] - 0.25).abs() < 1e-6);
+        assert!((parsed[1] - 0.5).abs() < 1e-6);
+        assert!((parsed[62 * ERGO_NUM_EXPERTS] - 1.75).abs() < 1e-6);
+
+        let mut raw_bin = Vec::with_capacity(ERGO_TABLE_BYTES);
+        for &v in &parsed {
+            raw_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let reparsed = parse_ergo_sensitivity_bytes(&raw_bin).unwrap();
+        assert_eq!(parsed, reparsed);
+
+        let mut merged = vec![0u64; ERGO_TABLE_ELEMS];
+        merged[5] = 42;
+        merged[62 * ERGO_NUM_EXPERTS + 255] = 99;
+        let rendered = format_ergo_route_log_json(&merged, 4);
+        let val: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(val["format"], "ergo-route-log-v1");
+        assert_eq!(val["world_size"], 4);
+        assert_eq!(val["total_routes"], 141);
+        assert_eq!(val["layers"]["1"][5], 42);
+        assert_eq!(val["layers"]["63"][255], 99);
     }
 }

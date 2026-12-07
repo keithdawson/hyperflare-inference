@@ -286,6 +286,126 @@ impl Drop for StreamGuard<'_> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct LayerPinPlan {
+    pub slot_to_expert: Vec<i32>,
+    pub expert_to_slot: Vec<i32>,
+    pub pinned_mask: u64,
+    pub freq_seed: Vec<u16>,
+}
+
+/// Parse an Improvement 3 work-domain pin file (`FLARE_ERGO_EXL3_PIN_FILE`) for one EP rank.
+///
+/// Maps global expert IDs to this rank's contiguous local slice `[rank*E_l .. (rank+1)*E_l)`.
+/// Places the top `min_slots` local experts into slots `0..min_slots-1` (protected from both
+/// TinyLFU eviction via `pinned_mask` and Elastic VMM shrink, which only drops upper slots
+/// `>= min_slots`), and fills slots `min_slots..seed_slots-1` with the next highest-ranked
+/// local experts. Any missing local experts fall back to ascending local-id order.
+pub(super) fn parse_ergo_pin_file_json(
+    raw_json: &str,
+    num_local_experts: usize,
+    rank: usize,
+    min_slots: usize,
+    max_slots: usize,
+    seed_slots: usize,
+    layers: &[u32],
+) -> Result<BTreeMap<u32, LayerPinPlan>> {
+    let parsed: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|err| invalid(format!("invalid FLARE_ERGO_EXL3_PIN_FILE JSON: {err}")))?;
+    let layers_obj = parsed
+        .get("layers")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| invalid("FLARE_ERGO_EXL3_PIN_FILE missing top-level 'layers' object"))?;
+
+    let base_ge = rank * num_local_experts;
+    let end_ge = base_ge + num_local_experts;
+    let pin_count = min_slots.min(seed_slots).min(num_local_experts).min(64);
+    let pinned_mask: u64 = if pin_count >= 64 {
+        u64::MAX
+    } else if pin_count == 0 {
+        0
+    } else {
+        (1u64 << pin_count) - 1
+    };
+
+    let mut out = BTreeMap::new();
+    for &layer in layers {
+        let mut ranked: Vec<(usize, f64)> = Vec::with_capacity(num_local_experts);
+        let mut seen = vec![false; num_local_experts];
+        if let Some(entries) = layers_obj
+            .get(&layer.to_string())
+            .and_then(|v| v.as_array())
+        {
+            for (idx, item) in entries.iter().enumerate() {
+                let (ge_opt, score) = if let Some(obj) = item.as_object() {
+                    let ge = obj.get("expert").and_then(|v| v.as_u64()).map(|v| v as usize);
+                    let cnt = obj
+                        .get("count")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or_else(|| (entries.len().saturating_sub(idx)) as f64);
+                    (ge, cnt.max(0.0))
+                } else {
+                    let ge = item.as_u64().map(|v| v as usize);
+                    (ge, (entries.len().saturating_sub(idx)) as f64)
+                };
+                if let Some(ge) = ge_opt
+                    && ge >= base_ge
+                    && ge < end_ge
+                {
+                    let le = ge - base_ge;
+                    if !seen[le] {
+                        seen[le] = true;
+                        ranked.push((le, score));
+                    }
+                }
+            }
+        }
+        // Fill any omitted local experts deterministically in ascending local-id order.
+        for (le, was_seen) in seen.iter().enumerate() {
+            if !was_seen {
+                ranked.push((le, 0.0));
+            }
+        }
+
+        let mut slot_to_expert = vec![-1i32; max_slots];
+        let mut expert_to_slot = vec![-1i32; num_local_experts];
+        for (slot, &(le, _)) in ranked.iter().take(seed_slots).enumerate() {
+            slot_to_expert[slot] = le as i32;
+            expert_to_slot[le] = slot as i32;
+        }
+
+        // Seed TinyLFU freq_table scaled into [1..64] so periodic halving keeps adapting smoothly.
+        let max_score = ranked
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(0.0f64, f64::max);
+        let mut freq_seed = vec![0u16; num_local_experts];
+        if max_score > 0.0 {
+            for &(le, s) in &ranked {
+                if s > 0.0 {
+                    let scaled = ((s / max_score) * 63.0).round() as u16 + 1;
+                    freq_seed[le] = scaled.min(64);
+                }
+            }
+        } else {
+            for (rank_pos, &(le, _)) in ranked.iter().take(seed_slots).enumerate() {
+                freq_seed[le] = (64usize.saturating_sub(rank_pos)).max(1) as u16;
+            }
+        }
+
+        out.insert(
+            layer,
+            LayerPinPlan {
+                slot_to_expert,
+                expert_to_slot,
+                pinned_mask,
+                freq_seed,
+            },
+        );
+    }
+    Ok(out)
+}
+
 impl NativeResources {
     /// Allocate an elastic expert tensor (`elastic-L{layer}-{w13,w2}`) as one pinned base
     /// handle `[0..min_slots)` plus one retained physical handle per elastic band.
@@ -562,18 +682,63 @@ impl NativeResources {
             Ok((addr, nbytes, storage.memory, buffer.dtype.as_str()))
         };
 
+        // Optional Improvement 3 runtime pin file override (`FLARE_ERGO_EXL3_PIN_FILE`).
+        let runtime_pin_plans = match std::env::var("FLARE_ERGO_EXL3_PIN_FILE") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                // L2: Refuse pin file unless Parallax LFU mode is enabled and static_hot == 0.
+                if let Ok(raw_p) = std::env::var("FLARE_ERGO_EP8_PARALLAX_LFU")
+                    && matches!(
+                        raw_p.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off"
+                    )
+                {
+                    return Err(invalid(
+                        "FLARE_ERGO_EXL3_PIN_FILE requires Parallax LFU mode (FLARE_ERGO_EP8_PARALLAX_LFU=1)",
+                    ));
+                }
+                if let Ok(raw_sh) = std::env::var("FLARE_ERGO_EP8_STATIC_HOT")
+                    && raw_sh.trim().parse::<u32>().unwrap_or(0) > 0
+                {
+                    return Err(invalid(format!(
+                        "FLARE_ERGO_EXL3_PIN_FILE requires static_hot=0, got FLARE_ERGO_EP8_STATIC_HOT={raw_sh:?}"
+                    )));
+                }
+                let path = raw.trim();
+                let body = std::fs::read_to_string(path).map_err(|err| {
+                    invalid(format!(
+                        "cannot read FLARE_ERGO_EXL3_PIN_FILE {path:?}: {err}"
+                    ))
+                })?;
+                Some(parse_ergo_pin_file_json(
+                    &body,
+                    num_experts,
+                    self.rank,
+                    spec.min_slots as usize,
+                    max_slots,
+                    seed,
+                    &spec.layers,
+                )?)
+            }
+            _ => None,
+        };
+
         // Keep host staging buffers alive past `cuStreamSynchronize` below!
-        let mut expert_to_slot = vec![-1i32; num_experts];
-        let mut slot_to_expert = vec![-1i32; max_slots];
+        let mut default_e2s = vec![-1i32; num_experts];
+        let mut default_s2e = vec![-1i32; max_slots];
         let mut slot_last_used_i32 = vec![0i32; max_slots];
         let mut slot_last_used_i64 = vec![0i64; max_slots];
         for i in 0..seed {
-            expert_to_slot[i] = i as i32;
-            slot_to_expert[i] = i as i32;
+            default_e2s[i] = i as i32;
+            default_s2e[i] = i as i32;
             slot_last_used_i32[i] = 1;
             slot_last_used_i64[i] = 1;
         }
         let active_slots_val: [i32; 1] = [seed_slots as i32];
+        // Retain per-layer staging vectors alive until stream_sync completes!
+        let mut staged_e2s: Vec<Vec<i32>> = Vec::with_capacity(spec.layers.len());
+        let mut staged_s2e: Vec<Vec<i32>> = Vec::with_capacity(spec.layers.len());
+        let mut staged_masks: Vec<Box<u64>> = Vec::with_capacity(spec.layers.len());
+        let mut staged_freqs: Vec<Vec<u16>> = Vec::with_capacity(spec.layers.len());
 
         unsafe {
             self.driver
@@ -699,9 +864,9 @@ impl NativeResources {
                     gscale_copies.push((vram_gs, all_gs, all_gs_mem, gs_copy));
                 }
                 if e2s_dtype != "int32"
-                    || e2s_nbytes < expert_to_slot.len() * 4
+                    || e2s_nbytes < num_experts * 4
                     || s2e_dtype != "int32"
-                    || s2e_nbytes < slot_to_expert.len() * 4
+                    || s2e_nbytes < max_slots * 4
                     || act_dtype != "int32"
                     || act_nbytes < 4
                 {
@@ -710,20 +875,141 @@ impl NativeResources {
                     )));
                 }
 
-                copy_src(vram_w13, host_w13, host_w13_mem, w13_copy_bytes)?;
-                if let Some(((vram_w2, _, _, _), (host_w2, _, host_w2_mem, _))) = w2_pair {
-                    copy_src(vram_w2, host_w2, host_w2_mem, w2_copy_bytes)?;
+                // Determine per-layer initial slot->expert mapping:
+                //   1) Runtime `FLARE_ERGO_EXL3_PIN_FILE` override (allows v2 pin reload without re-export),
+                //   2) Export-time non-default `slot_to_expert` baked into the `.core` payload, or
+                //   3) Default sequential `0..seed` (identical to stock behavior).
+                let mut custom_mapping: Option<(Vec<i32>, Vec<i32>)> = None;
+                let mut runtime_mask: Option<u64> = None;
+                let mut runtime_freq: Option<Vec<u16>> = None;
+                if let Some(plans) = &runtime_pin_plans
+                    && let Some(plan) = plans.get(&layer)
+                {
+                    custom_mapping = Some((plan.expert_to_slot.clone(), plan.slot_to_expert.clone()));
+                    runtime_mask = Some(plan.pinned_mask);
+                    runtime_freq = Some(plan.freq_seed.clone());
+                } else {
+                    // Check if the exported `.core` already stored a non-identity permutation in `slot_to_expert`.
+                    let mut exported_s2e = vec![-1i32; max_slots];
+                    self.driver.check(
+                        "cuMemcpyDtoH_v2",
+                        (self.driver.download)(
+                            exported_s2e.as_mut_ptr().cast(),
+                            s2e_addr,
+                            max_slots * 4,
+                        ),
+                    )?;
+                    let mut seen_exp = vec![false; num_experts];
+                    let mut valid_custom = seed > 0;
+                    let mut is_identity = true;
+                    for (slot, &exp_id) in exported_s2e.iter().take(seed).enumerate() {
+                        if exp_id < 0 || (exp_id as usize) >= num_experts || seen_exp[exp_id as usize] {
+                            valid_custom = false;
+                            break;
+                        }
+                        seen_exp[exp_id as usize] = true;
+                        if exp_id != slot as i32 {
+                            is_identity = false;
+                        }
+                    }
+                    if valid_custom && !is_identity {
+                        let mut e2s_vec = vec![-1i32; num_experts];
+                        let mut s2e_vec = vec![-1i32; max_slots];
+                        for (slot, &exp_id) in exported_s2e.iter().take(seed).enumerate() {
+                            s2e_vec[slot] = exp_id;
+                            e2s_vec[exp_id as usize] = slot as i32;
+                        }
+                        custom_mapping = Some((e2s_vec, s2e_vec));
+                    }
                 }
-                for (vram_gs, all_gs, all_gs_mem, gs_copy) in gscale_copies {
-                    copy_src(vram_gs, all_gs, all_gs_mem, gs_copy)?;
+
+                let (e2s_ptr, s2e_ptr) = if let Some((e2s_vec, s2e_vec)) = custom_mapping {
+                    let w13_sb = spec.w13_bytes_per_slot as usize;
+                    let w2_sb = spec.w2_bytes_per_slot as usize;
+                    for (slot, &exp_id) in s2e_vec.iter().take(seed).enumerate() {
+                        let e = exp_id as usize;
+                        copy_src(
+                            vram_w13 + (slot * w13_sb) as u64,
+                            host_w13 + (e * w13_sb) as u64,
+                            host_w13_mem,
+                            w13_sb,
+                        )?;
+                        if let Some(((vram_w2, _, _, _), (host_w2, _, host_w2_mem, _))) = w2_pair {
+                            copy_src(
+                                vram_w2 + (slot * w2_sb) as u64,
+                                host_w2 + (e * w2_sb) as u64,
+                                host_w2_mem,
+                                w2_sb,
+                            )?;
+                        }
+                        for &(vram_gs, all_gs, all_gs_mem, gs_copy) in &gscale_copies {
+                            let gs_sb = gs_copy / seed.max(1);
+                            copy_src(
+                                vram_gs + (slot * gs_sb) as u64,
+                                all_gs + (e * gs_sb) as u64,
+                                all_gs_mem,
+                                gs_sb,
+                            )?;
+                        }
+                    }
+                    staged_e2s.push(e2s_vec);
+                    staged_s2e.push(s2e_vec);
+                    (
+                        staged_e2s.last().unwrap().as_ptr(),
+                        staged_s2e.last().unwrap().as_ptr(),
+                    )
+                } else {
+                    copy_src(vram_w13, host_w13, host_w13_mem, w13_copy_bytes)?;
+                    if let Some(((vram_w2, _, _, _), (host_w2, _, host_w2_mem, _))) = w2_pair {
+                        copy_src(vram_w2, host_w2, host_w2_mem, w2_copy_bytes)?;
+                    }
+                    for (vram_gs, all_gs, all_gs_mem, gs_copy) in gscale_copies {
+                        copy_src(vram_gs, all_gs, all_gs_mem, gs_copy)?;
+                    }
+                    (default_e2s.as_ptr(), default_s2e.as_ptr())
+                };
+
+                if let Some(mask) = runtime_mask
+                    && let Some((pm_addr, pm_nbytes, _, _)) =
+                        resolve_opt(&format!("{prefix}.pinned_mask"))?
+                    && pm_nbytes >= 8
+                {
+                    staged_masks.push(Box::new(mask));
+                    self.driver.check(
+                        "cuMemcpyHtoDAsync_v2",
+                        (self.driver.upload_async)(
+                            pm_addr,
+                            (staged_masks.last().unwrap().as_ref() as *const u64).cast(),
+                            8,
+                            stream.handle,
+                        ),
+                    )?;
+                }
+                if let Some(freq_vec) = runtime_freq
+                    && let Some((ft_addr, ft_nbytes, _, ft_dtype)) =
+                        resolve_opt(&format!("{prefix}.freq_table"))?
+                    && matches!(ft_dtype, "int16" | "uint8")
+                    && ft_nbytes >= freq_vec.len() * 2
+                {
+                    staged_freqs.push(freq_vec);
+                    let fref = staged_freqs.last().unwrap();
+                    self.driver.check(
+                        "cuMemcpyHtoDAsync_v2",
+                        (self.driver.upload_async)(
+                            ft_addr,
+                            fref.as_ptr().cast(),
+                            fref.len() * 2,
+                            stream.handle,
+                        ),
+                    )?;
                 }
 
                 self.driver.check(
                     "cuMemcpyHtoDAsync_v2",
                     (self.driver.upload_async)(
                         e2s_addr,
-                        expert_to_slot.as_ptr().cast(),
-                        expert_to_slot.len() * 4,
+                        e2s_ptr.cast(),
+                        num_experts * 4,
                         stream.handle,
                     ),
                 )?;
@@ -731,8 +1017,8 @@ impl NativeResources {
                     "cuMemcpyHtoDAsync_v2",
                     (self.driver.upload_async)(
                         s2e_addr,
-                        slot_to_expert.as_ptr().cast(),
-                        slot_to_expert.len() * 4,
+                        s2e_ptr.cast(),
+                        max_slots * 4,
                         stream.handle,
                     ),
                 )?;
@@ -1013,5 +1299,43 @@ mod tests {
             total_kv_tokens > 3_500_000,
             "expected >3.5M KV tokens at S=12, got {total_kv_tokens}"
         );
+    }
+
+    #[test]
+    fn parse_ergo_pin_file_maps_ep4_ranks_and_protects_s_min_slots() {
+        let json = r#"{
+            "format": "ergo-pin-v1",
+            "layers": {
+                "1": [
+                    {"expert": 63, "count": 1000},
+                    {"expert": 5, "count": 500},
+                    {"expert": 127, "count": 900},
+                    {"expert": 70, "count": 300},
+                    {"expert": 12, "count": 200}
+                ]
+            }
+        }"#;
+        // Rank 0 owns global experts 0..64 -> local 63, 5, 12 ranked first, then fallback 0, 1, ...
+        let plans_r0 = parse_ergo_pin_file_json(json, 64, 0, 36, 48, 48, &[1]).unwrap();
+        let p0 = &plans_r0[&1];
+        assert_eq!(p0.slot_to_expert[0], 63);
+        assert_eq!(p0.slot_to_expert[1], 5);
+        assert_eq!(p0.slot_to_expert[2], 12);
+        assert_eq!(p0.slot_to_expert[3], 0);
+        assert_eq!(p0.expert_to_slot[63], 0);
+        assert_eq!(p0.expert_to_slot[5], 1);
+        assert_eq!(p0.expert_to_slot[12], 2);
+        assert_eq!(p0.pinned_mask, (1u64 << 36) - 1);
+        assert_eq!(p0.freq_seed[63], 64);
+        assert!(p0.freq_seed[5] < p0.freq_seed[63] && p0.freq_seed[5] > p0.freq_seed[12]);
+
+        // Rank 1 owns global experts 64..128 -> local 63 (=127-64) and 6 (=70-64) ranked first.
+        let plans_r1 = parse_ergo_pin_file_json(json, 64, 1, 36, 48, 48, &[1]).unwrap();
+        let p1 = &plans_r1[&1];
+        assert_eq!(p1.slot_to_expert[0], 63);
+        assert_eq!(p1.slot_to_expert[1], 6);
+        assert_eq!(p1.expert_to_slot[63], 0);
+        assert_eq!(p1.expert_to_slot[6], 1);
+        assert_eq!(p1.pinned_mask, (1u64 << 36) - 1);
     }
 }

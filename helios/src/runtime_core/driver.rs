@@ -273,6 +273,7 @@ driver! {
     event_sync: "cuEventSynchronize"(Handle);
     event_destroy: "cuEventDestroy_v2"(Handle);
     download: "cuMemcpyDtoH_v2"(*mut c_void, u64, usize);
+    download_async: "cuMemcpyDtoHAsync_v2"(*mut c_void, u64, usize, Handle);
     zero: "cuMemsetD8_v2"(u64, u8, usize);
     memset_d8_async: "cuMemsetD8Async"(u64, u8, usize, Handle);
     memset_d16_async: "cuMemsetD16Async"(u64, u16, usize, Handle);
