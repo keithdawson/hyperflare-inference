@@ -256,6 +256,19 @@ const PRIOR_ERGO_EXL3_EP8_PREFILL_HIGH: f64 = 4150.0; // S = 29 (3 cold exp = 60
 const PRIOR_ERGO_EXL3_EP8_PREFILL_MID: f64 = 3320.0; // S ~ 20 (12 cold exp = 240 MiB/L)
 const PRIOR_ERGO_EXL3_EP8_PREFILL_LOW: f64 = 2570.0; // S = 12 (20 cold exp = 400 MiB/L)
 
+// Estimated 4x RTX PRO 6000 Blackwell SM120 Ergo EP4 (64 routed experts/GPU, Mia-AiLab EXL3 2.50 bpw
+// mcg up=2/dn=3 = 20 MiB/expert/layer, S in [24..58]) over a single shared PCIe Gen5 x16 uplink
+// (~52 GB/s aggregate = ~13 GB/s/GPU under 4-way H2D). Steeper low-S slope than 8-uplink EP8 so the
+// goodput controller preserves high residency unless KV admission genuinely requires shedding bands;
+// online EMA adapts these priors once live measurements arrive.
+const PRIOR_ERGO_EXL3_EP4_DECODE_HIGH: [f64; 6] = [75.0, 175.0, 250.0, 320.0, 385.0, 470.0]; // S = 58 (90.6%)
+const PRIOR_ERGO_EXL3_EP4_DECODE_MID: [f64; 6] = [38.0, 72.0, 92.0, 112.0, 130.0, 155.0]; // S ~ 40 (62.5%)
+const PRIOR_ERGO_EXL3_EP4_DECODE_LOW: [f64; 6] = [18.0, 32.0, 40.0, 48.0, 56.0, 68.0]; // S = 24 (37.5%)
+
+const PRIOR_ERGO_EXL3_EP4_PREFILL_HIGH: f64 = 3500.0; // S = 58 (6 cold exp/GPU = 480 MiB/L across 4 GPUs)
+const PRIOR_ERGO_EXL3_EP4_PREFILL_MID: f64 = 2200.0; // S ~ 40 (24 cold exp/GPU)
+const PRIOR_ERGO_EXL3_EP4_PREFILL_LOW: f64 = 1300.0; // S = 24 (40 cold exp/GPU)
+
 #[derive(Clone, Copy)]
 struct PriorCurves {
     decode_high: [f64; 6],
@@ -280,6 +293,16 @@ fn select_prior_curves(manifest: &ElasticManifest) -> PriorCurves {
             prefill_high: PRIOR_ERGO_EXL3_EP8_PREFILL_HIGH,
             prefill_mid: PRIOR_ERGO_EXL3_EP8_PREFILL_MID,
             prefill_low: PRIOR_ERGO_EXL3_EP8_PREFILL_LOW,
+            knee_ratio: 0.5,
+        }
+    } else if manifest.num_experts == 64 && manifest.max_slots <= manifest.num_experts {
+        PriorCurves {
+            decode_high: PRIOR_ERGO_EXL3_EP4_DECODE_HIGH,
+            decode_mid: PRIOR_ERGO_EXL3_EP4_DECODE_MID,
+            decode_low: PRIOR_ERGO_EXL3_EP4_DECODE_LOW,
+            prefill_high: PRIOR_ERGO_EXL3_EP4_PREFILL_HIGH,
+            prefill_mid: PRIOR_ERGO_EXL3_EP4_PREFILL_MID,
+            prefill_low: PRIOR_ERGO_EXL3_EP4_PREFILL_LOW,
             knee_ratio: 0.5,
         }
     } else if manifest.num_experts == 128 && manifest.max_slots <= 96 {
@@ -1886,6 +1909,101 @@ mod tests {
             ctrl2.evaluate(&unblocked, 10 * SEC),
             ElasticDecision::Shrink {
                 reason: ShrinkReason::Goodput,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ergo_exl3_ep4_priors_monotonic_and_500k_admission() {
+        // 4x RTX PRO 6000 Blackwell Server Edition (96 GB ECC, SM120, single Gen5 x16 uplink ~52 GB/s) Mia-AiLab EXL3 EP4 geometry:
+        // 64 routed experts/GPU, S in [20..58] (38 bands x 1 slot, band_quantum = 1),
+        // kv_unit_bytes = 1,703,936 B (128 tok @ 52 KiB/tok / 4 GPUs w/ DSpark).
+        // At S_max=58 (~71.37 GiB experts), ~3.20 GiB base KV remains (~2,016 pages = ~258k tokens);
+        // each reclaimed band (63 x 20 MiB = 1.2305 GiB) adds ~775 pages (~99.2k tokens), so a
+        // single 500k request requires 3 bands (S=58 -> S=55) and S_min=20 reaches >= 4.0M KV tokens.
+        let kv_unit_bytes = 1_703_936u64;
+        let band_bytes = 63u64 * 20 * 1024 * 1024;
+        let make_manifest = |max_slots: u32, min_slots: u32, base_pages: u32| {
+            let base_bytes = u64::from(base_pages) * kv_unit_bytes;
+            let num_bands = max_slots - min_slots;
+            let total_pages = (base_bytes + u64::from(num_bands) * band_bytes) / kv_unit_bytes;
+            let mut cursor = base_bytes;
+            let mut bands = Vec::with_capacity(num_bands as usize);
+            for k in 0..num_bands {
+                let band_id = num_bands - 1 - k;
+                let byte_lo = cursor;
+                let byte_hi = cursor + band_bytes;
+                let page_lo = (byte_lo / kv_unit_bytes).min(total_pages) as u32;
+                let page_hi = byte_hi.div_ceil(kv_unit_bytes).min(total_pages) as u32;
+                bands.push(ElasticBandSpec {
+                    band_id,
+                    slot_start: min_slots + band_id,
+                    slot_end: min_slots + band_id + 1,
+                    kv_pages: page_lo..page_hi,
+                });
+                cursor = byte_hi;
+            }
+            ElasticManifest {
+                num_experts: 64,
+                min_slots,
+                max_slots,
+                initial_active_slots: max_slots,
+                kv_unit_bytes,
+                page_tokens: 128,
+                base_kv_pages: base_pages,
+                bands,
+                layers: (1..64u32).collect(),
+            }
+        };
+
+        let manifest_58 = make_manifest(58, 20, 2_016); // ~3.20 GiB (~258k tok) base KV at S=58
+        let mut ctrl = ElasticGoodputController::new(&manifest_58, ElasticConfig::default());
+        assert_eq!(ctrl.prior_decode_high, PRIOR_ERGO_EXL3_EP4_DECODE_HIGH);
+        assert_eq!(ctrl.prior_prefill_high, PRIOR_ERGO_EXL3_EP4_PREFILL_HIGH);
+        assert_eq!(ctrl.levels.len(), 39); // [58..20]
+        assert_eq!(ctrl.kv_tokens_for(58), 2_016 * 128);
+        assert!(ctrl.kv_tokens_for(56) < 500_000);
+        assert!(ctrl.kv_tokens_for(55) >= 500_000); // 3 bands from S=58
+        assert!(ctrl.kv_tokens_for(20) >= 4_000_000);
+        for win in ctrl.levels.windows(2) {
+            assert_eq!(win[0].slots, win[1].slots + 1);
+            assert!(win[0].kv_tokens < win[1].kv_tokens);
+            assert!(win[0].prefill_rel > win[1].prefill_rel);
+            for i in 0..6 {
+                assert!(win[0].decode_rel[i] > win[1].decode_rel[i]);
+            }
+        }
+        // Single 500k prompt from S=58 (~258k base KV) requires 3 bands (shrinks to S=55).
+        let single_500k = ElasticDemand {
+            total_concurrency: 1,
+            active_concurrency: 1,
+            max_concurrency: 8,
+            total_kv_tokens: 500_000,
+            max_request_kv_tokens: 500_000,
+            waiting_prefill_tokens: 0,
+            active_decode_budget_tokens: 9,
+            mean_output_tokens_override: Some(500.0),
+        };
+        assert!(matches!(
+            ctrl.evaluate(&single_500k, 0),
+            ElasticDecision::Shrink {
+                target_slots: 55,
+                reason: ShrinkReason::HardAdmissionFloor,
+                ..
+            }
+        ));
+
+        // S_max=56 (~5.7 GiB / ~3,590 pages = ~459.5k base KV) needs 1 band (S=55) for a single 500k prompt.
+        let manifest_56 = make_manifest(56, 20, 3_590);
+        let mut ctrl_56 = ElasticGoodputController::new(&manifest_56, ElasticConfig::default());
+        assert!(ctrl_56.kv_tokens_for(56) < 500_000);
+        assert!(ctrl_56.kv_tokens_for(55) >= 500_000);
+        assert!(matches!(
+            ctrl_56.evaluate(&single_500k, 0),
+            ElasticDecision::Shrink {
+                target_slots: 55,
+                reason: ShrinkReason::HardAdmissionFloor,
                 ..
             }
         ));
