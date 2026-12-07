@@ -1916,48 +1916,56 @@ mod tests {
 
     #[test]
     fn ergo_exl3_ep4_priors_monotonic_and_500k_admission() {
-        // Pandora 4x RTX PRO 6000 Blackwell SM120 Mia-AiLab EXL3 EP4 geometry:
-        // 64 routed experts/GPU, S in [24..58] (34 bands x 1 slot, band_quantum = 1),
+        // Pandora 4x RTX PRO 6000 Blackwell SM120 Mia-AiLab EXL3 EP4 geometry (matches Runbook §3.1):
+        // 64 routed experts/GPU, S in [20..58] (38 bands x 1 slot, band_quantum = 1),
         // kv_unit_bytes = 1,703,936 B (128 tok @ 52 KiB/tok / 4 GPUs w/ DSpark).
+        // At S_max=58 (~71.37 GiB experts), ~3.20 GiB base KV remains (~2,016 pages = ~258k tokens);
+        // each reclaimed band (63 x 20 MiB = 1.2305 GiB) adds ~775 pages (~99.2k tokens), so a
+        // single 500k request requires 3 bands (S=58 -> S=55) and S_min=20 reaches >= 4.0M KV tokens.
         let kv_unit_bytes = 1_703_936u64;
-        let base_pages = 5_000u32; // ~640k live base KV (>500k single request at S=58!)
-        let base_bytes = u64::from(base_pages) * kv_unit_bytes;
         let band_bytes = 63u64 * 20 * 1024 * 1024;
-        let num_bands = 34u32; // 58 - 24
-        let total_pages = (base_bytes + u64::from(num_bands) * band_bytes) / kv_unit_bytes;
-        let mut cursor = base_bytes;
-        let mut bands = Vec::with_capacity(num_bands as usize);
-        for k in 0..num_bands {
-            let band_id = num_bands - 1 - k;
-            let byte_lo = cursor;
-            let byte_hi = cursor + band_bytes;
-            let page_lo = (byte_lo / kv_unit_bytes).min(total_pages) as u32;
-            let page_hi = byte_hi.div_ceil(kv_unit_bytes).min(total_pages) as u32;
-            bands.push(ElasticBandSpec {
-                band_id,
-                slot_start: 24 + band_id,
-                slot_end: 24 + band_id + 1,
-                kv_pages: page_lo..page_hi,
-            });
-            cursor = byte_hi;
-        }
-        let manifest = ElasticManifest {
-            num_experts: 64,
-            min_slots: 24,
-            max_slots: 58,
-            initial_active_slots: 58,
-            kv_unit_bytes,
-            page_tokens: 128,
-            base_kv_pages: base_pages,
-            bands,
-            layers: (1..64u32).collect(),
+        let make_manifest = |max_slots: u32, min_slots: u32, base_pages: u32| {
+            let base_bytes = u64::from(base_pages) * kv_unit_bytes;
+            let num_bands = max_slots - min_slots;
+            let total_pages = (base_bytes + u64::from(num_bands) * band_bytes) / kv_unit_bytes;
+            let mut cursor = base_bytes;
+            let mut bands = Vec::with_capacity(num_bands as usize);
+            for k in 0..num_bands {
+                let band_id = num_bands - 1 - k;
+                let byte_lo = cursor;
+                let byte_hi = cursor + band_bytes;
+                let page_lo = (byte_lo / kv_unit_bytes).min(total_pages) as u32;
+                let page_hi = byte_hi.div_ceil(kv_unit_bytes).min(total_pages) as u32;
+                bands.push(ElasticBandSpec {
+                    band_id,
+                    slot_start: min_slots + band_id,
+                    slot_end: min_slots + band_id + 1,
+                    kv_pages: page_lo..page_hi,
+                });
+                cursor = byte_hi;
+            }
+            ElasticManifest {
+                num_experts: 64,
+                min_slots,
+                max_slots,
+                initial_active_slots: max_slots,
+                kv_unit_bytes,
+                page_tokens: 128,
+                base_kv_pages: base_pages,
+                bands,
+                layers: (1..64u32).collect(),
+            }
         };
-        let mut ctrl = ElasticGoodputController::new(&manifest, ElasticConfig::default());
+
+        let manifest_58 = make_manifest(58, 20, 2_016); // ~3.20 GiB (~258k tok) base KV at S=58
+        let mut ctrl = ElasticGoodputController::new(&manifest_58, ElasticConfig::default());
         assert_eq!(ctrl.prior_decode_high, PRIOR_ERGO_EXL3_EP4_DECODE_HIGH);
         assert_eq!(ctrl.prior_prefill_high, PRIOR_ERGO_EXL3_EP4_PREFILL_HIGH);
-        assert_eq!(ctrl.levels.len(), 35); // [58..24]
-        assert!(ctrl.kv_tokens_for(58) >= 500_000);
-        assert!(ctrl.kv_tokens_for(24) >= 4_000_000);
+        assert_eq!(ctrl.levels.len(), 39); // [58..20]
+        assert_eq!(ctrl.kv_tokens_for(58), 2_016 * 128);
+        assert!(ctrl.kv_tokens_for(56) < 500_000);
+        assert!(ctrl.kv_tokens_for(55) >= 500_000); // 3 bands from S=58
+        assert!(ctrl.kv_tokens_for(20) >= 4_000_000);
         for win in ctrl.levels.windows(2) {
             assert_eq!(win[0].slots, win[1].slots + 1);
             assert!(win[0].kv_tokens < win[1].kv_tokens);
@@ -1966,7 +1974,7 @@ mod tests {
                 assert!(win[0].decode_rel[i] > win[1].decode_rel[i]);
             }
         }
-        // Single 500k prompt fits inside base KV -> stays at S=58 (zero shrink).
+        // Single 500k prompt from S=58 (~258k base KV) requires 3 bands (shrinks to S=55).
         let single_500k = ElasticDemand {
             total_concurrency: 1,
             active_concurrency: 1,
@@ -1977,11 +1985,27 @@ mod tests {
             active_decode_budget_tokens: 9,
             mean_output_tokens_override: Some(500.0),
         };
-        assert_eq!(
+        assert!(matches!(
             ctrl.evaluate(&single_500k, 0),
-            ElasticDecision::Hold {
-                goodput_target_slots: 58
+            ElasticDecision::Shrink {
+                target_slots: 55,
+                reason: ShrinkReason::HardAdmissionFloor,
+                ..
             }
-        );
+        ));
+
+        // Recommended Runbook S_max=56 (~5.7 GiB / ~3,590 pages = ~459.5k base KV) needs 1 band (S=55).
+        let manifest_56 = make_manifest(56, 20, 3_590);
+        let mut ctrl_56 = ElasticGoodputController::new(&manifest_56, ElasticConfig::default());
+        assert!(ctrl_56.kv_tokens_for(56) < 500_000);
+        assert!(ctrl_56.kv_tokens_for(55) >= 500_000);
+        assert!(matches!(
+            ctrl_56.evaluate(&single_500k, 0),
+            ElasticDecision::Shrink {
+                target_slots: 55,
+                reason: ShrinkReason::HardAdmissionFloor,
+                ..
+            }
+        ));
     }
 }
